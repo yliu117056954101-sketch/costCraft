@@ -164,9 +164,13 @@ fn print_help() {
                                 （已登录会自动读取并关闭；首次需在窗口里登录一次）
                                 --if-due / --auto：距上次成功同步不足 24 小时则直接打印
                                 「未到同步时间（上次 …），跳过」并返回 0（供任务计划程序/开机脚本调用）
-  costCraft cost [--by-month]    花费报表：多币种统一折算成人民币（CNY）
-                                总月均 / 总年化 / 累计已花费（保守口径）/ 按币种 / 按服务占比 / 逐条明细
+  costCraft cost [--by-month] [--trend N] [--forecast M]
+                                 花费报表：多币种统一折算成人民币（CNY）
+                                 总月均 / 总年化 / 累计已花费（保守口径）/ 按币种 / 按服务占比 / 逐条明细
                                 --by-month：额外输出近 6 个月每月折合支出（按周期推算）
+                                --trend N / --forecast M（默认 6+6）：月度支出趋势——近 N 个月实际支出
+                                与未来 M 个月预计支出（按当前周期与汇率推算，自动续费假设；
+                                余额型与一次性不计入；缺汇率币种排除并提示）
   costCraft rate list             列出汇率表（币种 / 定点汇率 / 生效日期 / 来源）
   costCraft rate set <CUR> <定点值> [--as-of YYYY-MM-DD] [--source manual]
                                 设置某币种兑人民币汇率（定点字符串，4 位小数，如 7.1000）
@@ -930,17 +934,67 @@ fn rate_text_of(item: &cost::ItemCost) -> String {
     }
 }
 
-/// 花费报表（`costCraft cost [--by-month]`）：多币种统一折算人民币（CNY）。
+/// 花费报表（`costCraft cost [--by-month] [--trend N] [--forecast M]`）：多币种统一折算人民币（CNY）。
 fn cmd_cost(args: &[String]) -> i32 {
     let mut by_month = false;
-    for a in args {
-        match a.as_str() {
+    let mut trend: Option<usize> = None;
+    let mut forecast: Option<usize> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        match flag {
             "--by-month" => by_month = true,
+            "--trend" => {
+                // `--trend N`（N 可省，默认 6）
+                let v = match inline {
+                    Some(v) => Some(v),
+                    None => match args.get(i + 1) {
+                        Some(n) if n.parse::<usize>().is_ok() => {
+                            i += 1;
+                            Some(n.clone())
+                        }
+                        _ => None,
+                    },
+                };
+                let n = v.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6);
+                if n == 0 {
+                    eprintln!("--trend 需为 ≥1 的整数");
+                    return 2;
+                }
+                trend = Some(n);
+            }
+            "--forecast" => {
+                // `--forecast M`（M 可省，默认 6）
+                let v = match inline {
+                    Some(v) => Some(v),
+                    None => match args.get(i + 1) {
+                        Some(n) if n.parse::<usize>().is_ok() => {
+                            i += 1;
+                            Some(n.clone())
+                        }
+                        _ => None,
+                    },
+                };
+                let n = v.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6);
+                if n == 0 {
+                    eprintln!("--forecast 需为 ≥1 的整数");
+                    return 2;
+                }
+                forecast = Some(n);
+            }
             other => {
-                eprintln!("未知参数: {}（用法: costCraft cost [--by-month]）", other);
+                eprintln!(
+                    "未知参数: {}（用法: costCraft cost [--by-month] [--trend N] [--forecast M]）",
+                    other
+                );
                 return 2;
             }
         }
+        i += 1;
     }
     let db = match model::load_db() {
         Ok(d) => d,
@@ -1175,6 +1229,32 @@ fn cmd_cost(args: &[String]) -> i32 {
         println!("\n近 6 个月折合支出（按周期推算）：");
         for (ym, v) in cost::monthly_breakdown(&db.subscriptions, &rates, &today, 6) {
             println!("  {}  {}", ym, cost::fmt_cny(v));
+        }
+    }
+
+    // M8 月度支出趋势（近 N 月实际 + 未来 M 月预计）
+    if let Some(past_n) = trend {
+        let fc_m = forecast.unwrap_or(6);
+        let series = cost::monthly_series(&db.subscriptions, &rates, &today, past_n, fc_m);
+        println!(
+            "\n近 {} 个月实际支出（折合 CNY；含起始当月与今天已扣费）：",
+            past_n
+        );
+        for (ym, v) in &series.actual {
+            println!("  {}  {}", ym, cost::fmt_cny(*v));
+        }
+        println!(
+            "\n未来 {} 个月预计支出（折合 CNY；按当前周期与汇率推算，自动续费假设；余额型与一次性不计入）：",
+            fc_m
+        );
+        for (ym, v) in &series.forecast {
+            println!("  {}  {}", ym, cost::fmt_cny(*v));
+        }
+        if !series.missing_currencies.is_empty() {
+            println!(
+                "⚠ 缺汇率：{}（相关记录未计入趋势，不按 1:1 蒙混；用 `costCraft rate set` 补齐）",
+                series.missing_currencies.join("、")
+            );
         }
     }
 

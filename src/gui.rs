@@ -1550,6 +1550,7 @@ impl GuiApp {
                 ui.spacing_mut().item_spacing.y = 14.0;
                 self.cost_kpi_row(ui, p, &totals);
                 self.cost_service_share(ui, p, &totals);
+                self.cost_trend_chart(ui, p, today);
                 self.cost_detail_table(ui, p, &totals);
                 self.cost_balance_section(ui, p, &totals);
                 self.cost_rates_section(ui, p);
@@ -1688,6 +1689,131 @@ impl GuiApp {
                 );
             });
         }
+    }
+
+    /// 「支出趋势」区块（M8）：近 6 个月实际（主色实心条）+ 未来 6 个月预计（浅色描边条）月度柱状图。
+    /// 金额（分）→ 展示层 `fmt_cny` 千分位；hover 显示精确值；余额型 / 一次性 / 缺汇率记录不计入。
+    fn cost_trend_chart(&mut self, ui: &mut Ui, p: &Palette, today: &str) {
+        section_title(ui, p, "支出趋势");
+        let series = cost::monthly_series(&self.db.subscriptions, &self.rates, today, 6, 6);
+        if !series.missing_currencies.is_empty() {
+            ui.label(rtxt(
+                format!(
+                    "缺汇率 {}：相关记录未计入趋势（不按 1:1 蒙混），可在下方汇率表补齐",
+                    series.missing_currencies.join("、")
+                ),
+                11.5,
+                p.red,
+            ));
+        }
+        let bars: Vec<(String, cost::Cents, bool)> = series
+            .actual
+            .iter()
+            .map(|(k, v)| (k.clone(), *v, true))
+            .chain(series.forecast.iter().map(|(k, v)| (k.clone(), *v, false)))
+            .collect();
+        if bars.is_empty() {
+            ui.label(rtxt("暂无数据", 12.0, p.muted));
+            return;
+        }
+        // 图例
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let painter = ui.painter().clone();
+            let (r1, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+            painter.rect_filled(r1, CornerRadius::same(3), p.accent);
+            ui.label(rtxt("实际（已扣费）", 11.0, p.sub));
+            let (r2, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+            painter.rect_filled(r2, CornerRadius::same(3), tint(p.accent, 60));
+            ui.label(rtxt("预计（按当前周期与汇率推算，自动续费假设）", 11.0, p.sub));
+        });
+        let n = bars.len() as f32;
+        let gap = 6.0;
+        let avail = ui.available_width();
+        let bw = ((avail - gap * (n - 1.0)) / n).floor().max(10.0);
+        let chart_w = bw * n + gap * (n - 1.0);
+        let label_h = 16.0;
+        let chart_h = 110.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h + label_h), Sense::hover());
+        let painter = ui.painter().clone();
+        let base_y = rect.top() + chart_h;
+        painter.line_segment(
+            [Pos2::new(rect.left(), base_y), Pos2::new(rect.left() + chart_w, base_y)],
+            Stroke::new(1.0, p.border),
+        );
+        let max_v = bars.iter().map(|b| b.1).max().unwrap_or(0);
+        let pointer = ui.ctx().input(|i| i.pointer.latest_pos());
+        for (i, (ym, v, is_actual)) in bars.iter().enumerate() {
+            let x = rect.left() + i as f32 * (bw + gap);
+            let short = format!("{}-{}", &ym[2..4], &ym[5..7]);
+            let label_col = if *is_actual { p.sub } else { p.accent_hover };
+            if *v <= 0 {
+                // 零值月份：只画 x 轴标签
+                painter.text(
+                    Pos2::new(x + bw / 2.0, rect.top() + chart_h + label_h / 2.0),
+                    Align2::CENTER_CENTER,
+                    short,
+                    f_reg(9.5),
+                    p.muted,
+                );
+                continue;
+            }
+            let h = if max_v > 0 {
+                ((*v as f32) / (max_v as f32)) * (chart_h - 26.0)
+            } else {
+                0.0
+            }
+            .max(3.0);
+            let bar = Rect::from_min_size(Pos2::new(x, base_y - h), Vec2::new(bw, h));
+            if *is_actual {
+                painter.rect_filled(bar, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, p.accent);
+            } else {
+                painter.rect_filled(bar, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, tint(p.accent, 60));
+                painter.rect_stroke(
+                    bar,
+                    CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 },
+                    Stroke::new(1.0, p.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            // 柱顶金额（千分位）
+            painter.text(
+                Pos2::new(x + bw / 2.0, bar.min.y - 3.0),
+                Align2::CENTER_BOTTOM,
+                cost::fmt_cny(*v),
+                f_reg(9.5),
+                if *is_actual { p.ink } else { p.accent_hover },
+            );
+            // hover 显示精确值（月 + 金额）
+            if let Some(pos) = pointer {
+                if bar.contains(pos) {
+                    let tip = format!("{} {}", ym, cost::fmt_cny(*v));
+                    let tsz = painter.layout_no_wrap(tip.clone(), f_reg(11.0), p.ink).size();
+                    let tx = (pos.x - tsz.x / 2.0).max(rect.left());
+                    let ty = (bar.min.y - tsz.y - 14.0).max(rect.top());
+                    let tr = Rect::from_min_size(Pos2::new(tx, ty), tsz + Vec2::new(12.0, 8.0));
+                    painter.rect_filled(
+                        tr,
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(20, 26, 46, 235),
+                    );
+                    painter.text(tr.center(), Align2::CENTER_CENTER, tip, f_reg(11.0), Color32::WHITE);
+                }
+            }
+            painter.text(
+                Pos2::new(x + bw / 2.0, rect.top() + chart_h + label_h / 2.0),
+                Align2::CENTER_CENTER,
+                short,
+                f_reg(9.5),
+                label_col,
+            );
+        }
+        ui.add_space(6.0);
+        ui.label(rtxt(
+            "口径：实际 = 已扣费月份（含起始当月与今天已扣费）；预计 = 按当前周期与汇率推算（自动续费假设）；余额型与一次性不计入；缺汇率记录排除",
+            11.0,
+            p.muted,
+        ));
     }
 
     /// 「逐条明细」表：名称 / 原价 / 币种 / 汇率 / 折合月均 / 折合年化 / 累计已花费。

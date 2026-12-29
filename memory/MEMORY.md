@@ -227,3 +227,25 @@
   3. **未实现**：日均摊销、汇率联网获取、历史曲线、提醒通知（M8 待定）；`--by-month` 是「按周期边界落月」的推算，不是真实账单流水。
   4. **未验证**：真实账号数据下的花费报表（真实 `subscriptions.json` 中 ChatGPT 是 PHP 计价、WorkBuddy 无价格——无价格记录会按「缺价格」排除并提示）；跨币种汇率表的 GUI 编辑保存只做了合成数据验证（`rate set/list/rm` 与桌面端弹窗保存均已实测写 `rates.json`）。
   5. 截图脚本从 `data/private/gui-m4/_shot.py` 复制到 `data/private/cost-m7/_shot.py`，改用 `MoveWindow` 绝对像素设置窗口尺寸（原 `SetWindowPos` + `GetClientRect/GetWindowRect` 差值法在 DPI 虚拟化下会把窗口缩成 160×28）。
+
+## 2026-12-29 M8 月度支出趋势报表（v0.9.0）
+
+- **需求**：M8 月度支出趋势报表——近 N 个月实际支出 + 未来 M 个月预计支出（折合 CNY），CLI `cost --trend/--forecast` 与桌面端「支出趋势」柱状图；基于 M7 花费计算（`src/cost.rs`）。
+- **实现**：
+  - `src/cost.rs`：新增 `TrendSeries { actual, forecast, missing_currencies }` 与纯函数 `monthly_series(subs, rates, today, past_months, future_months)`：
+    - 扣费序列：第 k 期（k=0,1,2,…），第 0 期扣费日 = 起始日（`start` 缺省 `created_at`；都缺 → 整条不计）当天（**起始当月即扣 → 算**；与 M7 保守累计从第 1 期起口径不同，趋势把起始当月视为一次扣费）；k ≥ 1 = `date::add_months(起始日, k×周期月数, anchor_day)`（用记录的 `anchor_day`，月付每月 1 次 / quarterly 每 3 月 / yearly 每 12 月）；月桶 = 扣费日 `YYYY-MM`；
+    - 实际（actual）：扣费日 ≤ today（**含 today 当天**），`auto_renew=false` 的记录到 `expire` 截断（复用 M7 `effective_end`）；窗口 = 近 N 个月（含今天所在月）；
+    - 预计（forecast）：扣费日 > today 的后续各期，假设自动续费按当前周期与汇率持续；`auto_renew=false` 的记录扣费日 ≤ expire 才计（expire 缺失/非法 → 不产生预计）；窗口 = 今天之后 M 个月；
+    - once 与余额型不计入；缺汇率币种整条排除并记入 `missing_currencies`（去重排序，未填币种记「（未填币种）」）；
+    - 金额：M7 定点汇率折算 CNY 分（i128），月桶内累加；`month_key(total_months)` 辅助生成 `YYYY-MM`。
+  - `src/main.rs`：`cmd_cost` 增 `--trend N`（默认 6）与 `--forecast M`（默认 6）参数（支持 `--flag value` 与 `--flag=value` 两种写法，0 值报错返回 2）；报表在「按需充值」块后追加「近 N 个月实际支出」与「未来 M 个月预计支出」两段月度表 + 缺汇率提示；`help` 的 cost 行更新。
+  - `src/gui.rs`：花费视图（`cost_view`）在「按服务占比」与「逐条明细」之间新增 `cost_trend_chart`：painter 自绘柱状图（实际 = 主色实心条 + 顶部圆角，预计 = 浅色 60% 填充 + 描边条），柱顶千分位金额（`fmt_cny`）、x 轴 `YY-MM` 短标签、hover 显示精确值（深色 tooltip）、图例与图下口径说明；柱宽按条数均分（最多 12 根，820 最小宽不挤压）；缺汇率显示红色提示行；零值月份只画标签。
+  - `Cargo.toml`/`Cargo.lock`：0.8.0 → 0.9.0；`assets/preview_main.png` 更新为 v0.9.0 花费视图预览（含支出趋势图）。
+- **验证**：
+  - `cargo test` 57 项全过（50 + 新 7：`trend_monthly_across_months_and_years`（monthly 跨月跨年 + 预计跨年）、`trend_quarterly_yearly_and_once_balance_excluded`（quarterly 每 3 月一扣 / yearly 一年一扣 / once 与余额型不计）、`trend_auto_renew_false_truncates_at_expire`（expire 已过截断且无预计 / expire 在未来预计只到 expire，均含扣费日=expire 当天）、`trend_start_today_counts_and_deduction_on_today`（start=今天当月即扣 / 扣费日=今天含）、`trend_leap_year_feb_29`（闰年 2/29 锚定夹取 + 04-30 夹取）、`trend_missing_currency_excluded_and_listed`、`trend_series_additive_across_records`（明细和 = 月桶和））；debug/release 零告警。
+  - e2e（`COSTCRAFT_DATA_DIR=…\data\private\cost-m8` 合成数据：USD 月付 20.00 start 2026-06-05 / CNY 年付 488.00 start 2026-01-10 / PHP 月付 982.14 start 2026-11-20 / 一次性 50.00 / 余额型 / EUR 缺汇率；rates USD 7.1000 / CNY 1.0000 / PHP 0.1280；`COSTCRAFT_TODAY=2026-12-29`）：`cost --trend 6 --forecast 6` 输出——实际 2026-07..10 = ¥142.00、2026-11 与 2026-12 = ¥267.71（ChatGPT ¥142.00 + Manila ¥125.71）；预计 2027-01 = ¥755.71（142.00 + 488.00 + 125.71）、2027-02..06 = ¥267.71；⚠ 缺汇率 EUR。与手算逐月一致。`rate set USD/CNY/PHP` + `rate list` 回归通过（`rates.json` 落在 cost-m8 数据目录）。
+  - GUI 截图（`COSTCRAFT_DATA_DIR=cost-m8` + `COSTCRAFT_TODAY=2026-12-29` + `COSTCRAFT_GUI_PREVIEW=cost`，后台 PrintWindow）：`shot_trend.png`（960×688：12 根柱齐全——6 根主色实心（实际）+ 6 根浅色描边（预计），柱顶金额 ¥142.00×4 / ¥267.71×2 / ¥755.71 / ¥267.71×5 可读，x 轴 `26-07..27-06` 短标签、图例与红色缺汇率提示正常）、`shot_trend_min.png`（820 宽 + 920 高：整图完整、柱宽变窄但标签/金额不挤压不重叠）、基线回归 `cost` 输出与手算一致；逐张 ViewImage 自检通过。
+  - release：`deliverables\costCraft.exe` 7,618,048 B，sha256 `5e13806bc5a24545c3d212196b9f134b253e59e50014111e90ada23166e602d3`，FileVersion/ProductVersion 0.9.0.0，PE Subsystem 2，`ExtractIconExW` 1 组；旧 0.8.0 未被占用直接覆盖；`help | head -3` 输出 v0.9.0；release `cost --trend 6 --forecast 6` 与 debug 输出一致；`sync --if-due`（web-probe last_sync 新鲜）→「未到同步时间（上次 2026-12-29 15:21），跳过」rc=0。
+  - 未动真实 `%APPDATA%\costCraft\` 与 `deliverables\costCraft-data\`（测试全在 `data/private/cost-m8` 副本）。
+- **产物**：`src/cost.rs`、`src/main.rs`、`src/gui.rs`、`Cargo.toml`/`Cargo.lock`、`assets/preview_main.png`、`README.md`（含「四·补2、M8 月度支出趋势」）、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.9.0，gitignored）。
+- **遗留/说明**：预计基于「自动续费按当前周期持续」假设（实际可能涨价/降档/取消）；预计不含「今天之后、本月内」的剩余扣费（从下个月起算）；趋势含起始当月扣费（k=0），与 M7 保守累计（从第 1 期起）数字可能略差，属口径设计；汇率手动维护不联网；GUI 图表固定 6+6（CLI 可调）。

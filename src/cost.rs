@@ -810,6 +810,167 @@ pub fn monthly_breakdown(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// 月度支出趋势（M8）：近 N 个月实际 + 未来 M 个月预计
+// ---------------------------------------------------------------------------
+
+/// 月度支出趋势（M8）：月桶 `YYYY-MM`，金额为折合 CNY 的**分**。
+/// - `actual`：近 `past_months` 个月（含今天所在月），从早到晚；
+/// - `forecast`：今天之后 `future_months` 个月，从早到晚；
+/// - `missing_currencies`：缺汇率的币种（去重排序，未填币种记为「（未填币种）」），
+///   相关记录从实际与预计中**整条排除**（不按 1:1 蒙混）。
+#[derive(Clone, Debug, Default)]
+pub struct TrendSeries {
+    pub actual: Vec<(String, Cents)>,
+    pub forecast: Vec<(String, Cents)>,
+    pub missing_currencies: Vec<String>,
+}
+
+/// 月份序号（自公元 0 年 1 月起的月数）→ `YYYY-MM`。
+fn month_key(total_months: i64) -> String {
+    let y = total_months.div_euclid(12);
+    let m = total_months.rem_euclid(12) + 1;
+    format!("{:04}-{:02}", y, m)
+}
+
+/// 月度支出趋势（M8，纯函数）。
+///
+/// 口径：
+/// - 仅订阅型记录（kind != "balance"、cycle 有值、price 有值、start / created_at 至少一个合法）；
+///   **once（一次性）与余额型不计入**（与 M7 月均口径一致）；
+/// - 扣费序列：第 k 期（k = 0,1,2,…）扣费日 = 第 0 期为起始日本身（**起始当月即扣 → 算**），
+///   k ≥ 1 为 `date::add_months(起始日, k × 周期月数, anchor_day)`；月桶 = 扣费日的 `YYYY-MM`；
+///   （与 M7「保守累计」从第 1 期起算不同：趋势把起始当月视为一次扣费）
+/// - 实际（actual）：扣费日 ≤ today（含 today 当天），且 `auto_renew=false` 的记录到 `expire` 截断
+///   （同 M7 `effective_end`）；
+/// - 预计（forecast）：扣费日 > today 的后续各期，假设自动续费按当前周期与汇率持续；
+///   `auto_renew=false` 的记录扣费日 ≤ expire 才计（expire 缺失 / 非法 → 不产生预计）；
+/// - 缺汇率的币种：整条从实际与预计中排除并记入 `missing_currencies`。
+pub fn monthly_series(
+    subs: &[Subscription],
+    rates: &RateTable,
+    today: &str,
+    past_months: usize,
+    future_months: usize,
+) -> TrendSeries {
+    let (ty, tm, _) = date::parse(today).unwrap_or((1970, 1, 1));
+    // 实际窗口：含今天所在月，往前 past_months 个月
+    let mut actual_keys: Vec<String> = Vec::new();
+    for k in (0..past_months.max(1)).rev() {
+        let total = ty as i64 * 12 + (tm as i64 - 1) - k as i64;
+        actual_keys.push(month_key(total));
+    }
+    // 预计窗口：今天之后 future_months 个月（跨年自动由月序号推进处理）
+    let mut forecast_keys: Vec<String> = Vec::new();
+    for k in 1..=future_months.max(1) {
+        let total = ty as i64 * 12 + (tm as i64 - 1) + k as i64;
+        forecast_keys.push(month_key(total));
+    }
+    let fc_last: Option<String> = forecast_keys.last().cloned();
+
+    let mut actual_map: BTreeMap<String, Cents> =
+        actual_keys.iter().map(|k| (k.clone(), 0)).collect();
+    let mut forecast_map: BTreeMap<String, Cents> =
+        forecast_keys.iter().map(|k| (k.clone(), 0)).collect();
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+
+    for sub in subs {
+        if sub.is_balance() || sub.cycle == Some(Cycle::Once) {
+            continue;
+        }
+        let Some(mpc) = sub.cycle.and_then(|c| c.months()) else {
+            continue;
+        };
+        let Some(base) = effective_start(sub) else {
+            continue;
+        };
+        let Some(price) = parse_price_cents(sub.price.as_deref().unwrap_or("")) else {
+            continue;
+        };
+        let currency = sub.currency.trim().to_uppercase();
+        let Some(rate) = rates.fixed_rate(&currency) else {
+            let key = if currency.is_empty() {
+                "（未填币种）".to_string()
+            } else {
+                currency
+            };
+            missing.insert(key);
+            continue;
+        };
+        let cny = convert_cents(price, rate);
+        // 实际窗口截止：auto_renew=false 且 expire 已过 → expire（同 M7 effective_end）；否则 today
+        let actual_end = effective_end(sub, today);
+        // 预计窗口截止：auto_renew=false → 扣费日 ≤ expire（expire 缺失/非法 → 不产生预计）
+        let forecast_end: Option<String> = if sub.auto_renew {
+            None
+        } else {
+            let e = sub.expire.trim();
+            if !e.is_empty() && date::is_valid(e) {
+                Some(e.to_string())
+            } else {
+                None
+            }
+        };
+        let anchor = sub.anchor_day;
+        // 第 0 期 = 起始日当天；第 k 期 = add_months(起始日, k×月数, anchor_day)
+        let mut k: i64 = 0;
+        while k <= 1200 {
+            let d = if k == 0 {
+                base.clone()
+            } else {
+                match date::add_months(&base, k * mpc, anchor) {
+                    Some(d) => d,
+                    None => break,
+                }
+            };
+            let bucket = &d[..7];
+            if d.as_str() > today {
+                // 预计区：扣费日已越过预计窗口（日期单调递增，后面更大）→ 结束
+                let beyond = match &fc_last {
+                    Some(last) => bucket > last.as_str(),
+                    None => true,
+                };
+                if beyond {
+                    break;
+                }
+                // forecast_end = None（自动续费）→ 无限期持续；Some(expire) → 扣费日 ≤ expire 才计
+                let exceeds = match &forecast_end {
+                    Some(fe) => d.as_str() > fe.as_str(),
+                    None => false,
+                };
+                if !exceeds {
+                    if let Some(v) = forecast_map.get_mut(bucket) {
+                        *v += cny;
+                    }
+                }
+            } else if d.as_str() <= actual_end.as_str() {
+                if let Some(v) = actual_map.get_mut(bucket) {
+                    *v += cny;
+                }
+            }
+            k += 1;
+        }
+    }
+
+    TrendSeries {
+        actual: actual_keys
+            .into_iter()
+            .map(|k| {
+                let v = actual_map.get(&k).copied().unwrap_or(0);
+                (k, v)
+            })
+            .collect(),
+        forecast: forecast_keys
+            .into_iter()
+            .map(|k| {
+                let v = forecast_map.get(&k).copied().unwrap_or(0);
+                (k, v)
+            })
+            .collect(),
+        missing_currencies: missing.into_iter().collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,5 +1317,169 @@ mod tests {
         assert_eq!(rows[5].0, "2026-12");
         assert_eq!(rows[5].1, 14_200);
         assert_eq!(rows[4].1, 0);
+    }
+
+    // ---------------- 月度趋势（M8） ----------------
+
+    #[test]
+    fn trend_monthly_across_months_and_years() {
+        let t = table(&[("USD", "7.1000")]);
+        // 月付 20 USD，起始 2026-09-05（第 0 期 = 起始当天，当月即扣），自动续费
+        let s = sub(
+            "m",
+            Some("20.00"),
+            "USD",
+            Some(Cycle::Monthly),
+            "2026-09-05",
+            "2027-09-05",
+            true,
+        );
+        let series = monthly_series(&[s], &t, "2026-12-29", 6, 6);
+        // 实际窗口：2026-07 .. 2026-12
+        let keys: Vec<&str> = series.actual.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(keys, vec!["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]);
+        // 扣费日 09-05 / 10-05 / 11-05 / 12-05 → 各 ¥142.00；07 / 08 无扣费
+        assert_eq!(series.actual[0].1, 0);
+        assert_eq!(series.actual[1].1, 0);
+        assert_eq!(series.actual[2].1, 14_200);
+        assert_eq!(series.actual[3].1, 14_200);
+        assert_eq!(series.actual[4].1, 14_200);
+        assert_eq!(series.actual[5].1, 14_200);
+        // 预计窗口：2027-01 .. 2027-06（跨年），每月一期
+        let fkeys: Vec<&str> = series.forecast.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(fkeys, vec!["2027-01", "2027-02", "2027-03", "2027-04", "2027-05", "2027-06"]);
+        for r in &series.forecast {
+            assert_eq!(r.1, 14_200, "forecast {}", r.0);
+        }
+        assert!(series.missing_currencies.is_empty());
+    }
+
+    #[test]
+    fn trend_quarterly_yearly_and_once_balance_excluded() {
+        let t = table(&[("CNY", "1.0000")]);
+        // 季付 300 CNY，起始 2026-02-10 → 扣费 02-10 / 05-10 / 08-10 / 11-10（实际）与 2027-02-10（预计）
+        let q = sub("q", Some("300.00"), "CNY", Some(Cycle::Quarterly), "2026-02-10", "2027-11-10", true);
+        // 年付 488 CNY，起始 2026-01-10 → 实际窗口内无扣费，预计 2027-01-10 一期
+        let y = sub("y", Some("488.00"), "CNY", Some(Cycle::Yearly), "2026-01-10", "2027-01-10", true);
+        // 一次性与余额型不计入
+        let once = sub("once", Some("50.00"), "CNY", Some(Cycle::Once), "2026-08-01", "", false);
+        let bal = balance_sub("bal", "CNY", "88.66", "321.45");
+        let series = monthly_series(&[q, y, once, bal], &t, "2026-12-29", 6, 6);
+        // 实际窗口 2026-07 .. 2026-12：季付扣费月为 08（08-10）与 11（11-10）
+        let get = |rows: &[(String, Cents)], k: &str| -> Cents {
+            rows.iter().find(|r| r.0 == k).map(|r| r.1).unwrap_or(-1)
+        };
+        for k in ["2026-07", "2026-09", "2026-10", "2026-12"] {
+            assert_eq!(get(&series.actual, k), 0, "actual {}", k);
+        }
+        assert_eq!(get(&series.actual, "2026-08"), 30_000);
+        assert_eq!(get(&series.actual, "2026-11"), 30_000);
+        // 预计窗口 2027-01 .. 2027-06：年付 2027-01（¥488.00）；季付 2027-02 与 2027-05（¥300.00，自动续费按季持续）
+        assert_eq!(get(&series.forecast, "2027-01"), 48_800);
+        assert_eq!(get(&series.forecast, "2027-02"), 30_000);
+        assert_eq!(get(&series.forecast, "2027-03"), 0);
+        assert_eq!(get(&series.forecast, "2027-04"), 0);
+        assert_eq!(get(&series.forecast, "2027-05"), 30_000);
+        assert_eq!(get(&series.forecast, "2027-06"), 0);
+    }
+
+    #[test]
+    fn trend_auto_renew_false_truncates_at_expire() {
+        let t = table(&[("CNY", "1.0000")]);
+        // 已取消自动续费、expire 已过：实际到 expire 截断，且不产生预计
+        let past = sub("p", Some("30.00"), "CNY", Some(Cycle::Monthly), "2026-08-01", "2026-10-01", false);
+        let s1 = monthly_series(&[past], &t, "2026-12-29", 6, 6);
+        let get = |rows: &[(String, Cents)], k: &str| -> Cents {
+            rows.iter().find(|r| r.0 == k).map(|r| r.1).unwrap_or(-1)
+        };
+        assert_eq!(get(&s1.actual, "2026-08"), 3_000);
+        assert_eq!(get(&s1.actual, "2026-09"), 3_000);
+        assert_eq!(get(&s1.actual, "2026-10"), 3_000); // 扣费日 10-01 ≤ expire（含当天）
+        assert_eq!(get(&s1.actual, "2026-11"), 0);      // expire 之后不再扣
+        for r in &s1.forecast {
+            assert_eq!(r.1, 0, "取消续费不应有预计 {}", r.0);
+        }
+        // 已取消自动续费、expire 在未来：实际照常，预计只到 expire（2027-03-01）
+        let future = sub("f", Some("30.00"), "CNY", Some(Cycle::Monthly), "2026-11-01", "2027-03-01", false);
+        let s2 = monthly_series(&[future], &t, "2026-12-29", 6, 6);
+        assert_eq!(get(&s2.actual, "2026-11"), 3_000);
+        assert_eq!(get(&s2.actual, "2026-12"), 3_000);
+        assert_eq!(get(&s2.forecast, "2027-01"), 3_000);
+        assert_eq!(get(&s2.forecast, "2027-02"), 3_000);
+        assert_eq!(get(&s2.forecast, "2027-03"), 3_000); // 扣费日 03-01 ≤ expire（含当天）
+        assert_eq!(get(&s2.forecast, "2027-04"), 0);
+        assert_eq!(get(&s2.forecast, "2027-05"), 0);
+    }
+
+    #[test]
+    fn trend_start_today_counts_and_deduction_on_today() {
+        let t = table(&[("CNY", "1.0000")]);
+        // start = 今天：起始当月即扣（第 0 期），落在实际窗口最后一个月
+        let s = sub("s", Some("100.00"), "CNY", Some(Cycle::Monthly), "2026-12-29", "2027-01-29", true);
+        let series = monthly_series(&[s], &t, "2026-12-29", 6, 6);
+        let get = |rows: &[(String, Cents)], k: &str| -> Cents {
+            rows.iter().find(|r| r.0 == k).map(|r| r.1).unwrap_or(-1)
+        };
+        assert_eq!(get(&series.actual, "2026-12"), 10_000);
+        // 预计从下个月起继续
+        assert_eq!(get(&series.forecast, "2027-01"), 10_000);
+        // start 在上月、扣费日恰好 = 今天（含当天 → 计入实际）
+        let s2 = sub("s2", Some("100.00"), "CNY", Some(Cycle::Monthly), "2026-11-29", "2027-11-29", true);
+        let series2 = monthly_series(&[s2], &t, "2026-12-29", 6, 6);
+        assert_eq!(get(&series2.actual, "2026-12"), 10_000);
+    }
+
+    #[test]
+    fn trend_leap_year_feb_29() {
+        let t = table(&[("CNY", "1.0000")]);
+        // 月付起始 2024-01-31：锚定推进 2024-02-29（闰年）/ 03-31 / 04-30（月末夹取）
+        let s = sub("s", Some("100.00"), "CNY", Some(Cycle::Monthly), "2024-01-31", "2025-01-31", true);
+        // today = 2024-04-30：扣费日 04-30 恰为今天（含当天 → 实际）；预计 05/06/07 各一期
+        let series = monthly_series(&[s], &t, "2024-04-30", 3, 3);
+        let get = |rows: &[(String, Cents)], k: &str| -> Cents {
+            rows.iter().find(|r| r.0 == k).map(|r| r.1).unwrap_or(-1)
+        };
+        assert_eq!(get(&series.actual, "2024-02"), 10_000); // 2024-02-29（闰年锚定夹取）
+        assert_eq!(get(&series.actual, "2024-03"), 10_000); // 2024-03-31
+        assert_eq!(get(&series.actual, "2024-04"), 10_000); // 2024-04-30（= 今天，含当天）
+        assert_eq!(get(&series.forecast, "2024-05"), 10_000); // 05-31
+        assert_eq!(get(&series.forecast, "2024-06"), 10_000); // 06-30（夹取）
+        assert_eq!(get(&series.forecast, "2024-07"), 10_000); // 07-31
+    }
+
+    #[test]
+    fn trend_missing_currency_excluded_and_listed() {
+        // 汇率表只有 CNY：USD 记录整条排除并出现在 missing 列表
+        let t = table(&[("CNY", "1.0000")]);
+        let usd = sub("usd", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-10-05", "2027-10-05", true);
+        let cny = sub("cny", Some("30.00"), "CNY", Some(Cycle::Monthly), "2026-11-05", "2027-11-05", true);
+        let series = monthly_series(&[usd, cny], &t, "2026-12-29", 6, 6);
+        assert_eq!(series.missing_currencies, vec!["USD".to_string()]);
+        let get = |rows: &[(String, Cents)], k: &str| -> Cents {
+            rows.iter().find(|r| r.0 == k).map(|r| r.1).unwrap_or(-1)
+        };
+        // 只有 CNY 记录计入
+        assert_eq!(get(&series.actual, "2026-11"), 3_000);
+        assert_eq!(get(&series.actual, "2026-12"), 3_000);
+        assert_eq!(get(&series.forecast, "2027-01"), 3_000);
+    }
+
+    #[test]
+    fn trend_series_additive_across_records() {
+        // 明细和 = 月桶和：两条记录分别计算再逐桶相加 == 合并计算
+        let t = table(&[("USD", "7.1000"), ("CNY", "1.0000")]);
+        let a = sub("a", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-09-05", "2027-09-05", true);
+        let b = sub("b", Some("488.00"), "CNY", Some(Cycle::Yearly), "2026-01-10", "2027-01-10", true);
+        let sa = monthly_series(&[a.clone()], &t, "2026-12-29", 6, 6);
+        let sb = monthly_series(&[b.clone()], &t, "2026-12-29", 6, 6);
+        let both = monthly_series(&[a.clone(), b.clone()], &t, "2026-12-29", 6, 6);
+        for i in 0..both.actual.len() {
+            assert_eq!(both.actual[i].0, sa.actual[i].0);
+            assert_eq!(both.actual[i].1, sa.actual[i].1 + sb.actual[i].1);
+        }
+        for i in 0..both.forecast.len() {
+            assert_eq!(both.forecast[i].0, sa.forecast[i].0);
+            assert_eq!(both.forecast[i].1, sa.forecast[i].1 + sb.forecast[i].1);
+        }
     }
 }
