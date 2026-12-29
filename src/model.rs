@@ -42,12 +42,12 @@ impl Cycle {
     }
 }
 
-/// 一条续费/变更记录（renew 时追加）。
+/// 一条续费/变更记录（renew / sync 时追加）。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct RenewRecord {
     /// 操作发生日（today）
     pub date: String,
-    /// 动作：renew / set
+    /// 动作：add / renew / sync / set
     pub action: String,
     #[serde(default)]
     pub from: String,
@@ -63,6 +63,9 @@ pub struct Subscription {
     pub name: String,
     #[serde(default)]
     pub service: String,
+    /// 账号同步来源键："chatgpt" / "google" / 空（手工记录）；同步时按此匹配已有记录
+    #[serde(default)]
+    pub source: String,
     #[serde(default)]
     pub plan: String,
     /// 原始价格字符串（仅记录；M1 不做花费计算）

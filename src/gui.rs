@@ -204,6 +204,8 @@ pub struct GuiApp {
     confirm_delete: Option<(String, String)>,
     toast: Option<(String, bool)>,
     last_focused: Option<bool>,
+    /// 「同步账号」子进程（`costCraft sync`）结果接收端；Some 表示同步进行中
+    sync_rx: Option<std::sync::mpsc::Receiver<(bool, String)>>,
 }
 
 impl GuiApp {
@@ -215,6 +217,7 @@ impl GuiApp {
             confirm_delete: None,
             toast: None,
             last_focused: None,
+            sync_rx: None,
         };
         match model::load_db() {
             Ok(db) => app.db = db,
@@ -302,6 +305,7 @@ impl GuiApp {
                 id: next_id.to_string(),
                 name,
                 service: form.service.trim().to_string(),
+                source: String::new(),
                 plan: form.plan.trim().to_string(),
                 price: price_opt,
                 currency: form.currency.trim().to_uppercase(),
@@ -367,6 +371,95 @@ impl GuiApp {
         }
     }
 
+    /// 在后台线程以子进程方式运行 `costCraft sync`（WebView2 窗口由子进程自己开），
+    /// 不阻塞桌面端事件循环；结果经 mpsc 回传，主线程刷新列表并 toast。
+    fn start_sync(&mut self, ctx: &egui::Context) {
+        if self.sync_rx.is_some() {
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.toast = Some((format!("无法定位程序路径: {}", e), false));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("sync");
+            // 透传当前数据目录/日期覆盖（子进程默认继承环境，这里显式带上以防被清空）
+            for key in ["COSTCRAFT_DATA_DIR", "COSTCRAFT_TODAY"] {
+                if let Ok(v) = std::env::var(key) {
+                    if !v.trim().is_empty() {
+                        cmd.env(key, v);
+                    }
+                }
+            }
+            let msg = match cmd.output() {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+                    let stderr = String::from_utf8_lossy(&out.stderr).replace('\r', "");
+                    if out.status.success() {
+                        let summary = stdout
+                            .lines()
+                            .rev()
+                            .find(|l| l.starts_with("同步完成"))
+                            .unwrap_or("同步完成");
+                        (true, summary.trim().to_string())
+                    } else {
+                        let err = stderr
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| l.trim().trim_start_matches("[sync] ").to_string())
+                            .unwrap_or_else(|| "同步失败".to_string());
+                        (false, format!("同步失败：{}", err))
+                    }
+                }
+                Err(e) => (false, format!("启动同步窗口失败: {}", e)),
+            };
+            let _ = tx.send(msg);
+            ctx2.request_repaint();
+        });
+        self.sync_rx = Some(rx);
+        self.toast = Some((
+            "正在同步，请在窗口中完成登录（如已登录会自动读取并关闭）".into(),
+            true,
+        ));
+    }
+
+    /// 非阻塞收取同步子进程结果；结束后刷新列表并 toast。
+    fn poll_sync(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.sync_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((ok, msg)) => {
+                self.sync_rx = None;
+                if ok {
+                    match model::load_db() {
+                        Ok(db) => self.db = db,
+                        Err(e) => {
+                            self.toast = Some((e, false));
+                            return;
+                        }
+                    }
+                }
+                self.toast = Some((msg, ok));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // 同步中：定时重绘，等待子进程结束
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.sync_rx = None;
+                self.toast = Some(("同步进程异常结束".into(), false));
+            }
+        }
+    }
+
     fn draw_summary_card(ui: &mut egui::Ui, p: Palette, label: &str, value: usize, color: Color32) {
         egui::Frame::new()
             .fill(p.card)
@@ -385,6 +478,8 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_style(&ctx);
+        // 收取后台同步子进程的结果（不阻塞事件循环）
+        self.poll_sync(&ctx);
         // 窗口重新获得焦点（从别的应用切回）→ 重新读取本地数据，兼容命令行同时改过
         let focused = ctx.input(|i| i.focused);
         if let Some(prev) = self.last_focused {
@@ -418,6 +513,16 @@ impl eframe::App for GuiApp {
                         .corner_radius(8);
                         if ui.add(add_btn).clicked() {
                             self.form = Some(FormState::new());
+                        }
+                        let syncing = self.sync_rx.is_some();
+                        let sync_label = if syncing { "同步中…" } else { "同步账号" };
+                        let sync_btn = egui::Button::new(
+                            RichText::new(sync_label)
+                                .size(13.5)
+                                .color(if syncing { p.sub } else { p.ink }),
+                        );
+                        if ui.add_enabled(!syncing, sync_btn).clicked() {
+                            self.start_sync(&ctx);
                         }
                         if ui.button("刷新").clicked() {
                             self.reload();

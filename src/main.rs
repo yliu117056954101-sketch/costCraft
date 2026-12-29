@@ -1,11 +1,13 @@
 //! costCraft：个人 AI 付费订阅到期监测与记录（Rust，原生 egui 桌面端 + CLI，本地 JSON）。
 //! 无参数启动 → 桌面端（GUI）；带子命令 → 命令行。
-//! 当前范围：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）；花费计算暂不做（仅保留价格字段记录）。
-//! 用法：costCraft <add|list|check|renew|remove|show|export|help> ...
+//! 当前范围：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）+ 账号同步（WebView2 读取订阅页）；花费计算暂不做（仅保留价格字段记录）。
+//! 用法：costCraft <add|list|check|renew|remove|show|export|sync|help> ...
 
 mod date;
 mod gui;
 mod model;
+mod sync;
+mod webprobe;
 
 use model::{Cycle, Db, RenewRecord, Subscription};
 use std::io::IsTerminal;
@@ -22,6 +24,17 @@ fn main() {
         }
         return;
     }
+    if args[0] == "--web-probe" {
+        let url = args
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| "https://chatgpt.com/".to_string());
+        if let Err(e) = webprobe::run_probe(&url) {
+            eprintln!("[web-probe] 失败: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
     let code = match args[0].as_str() {
         "add" => cmd_add(&args[1..]),
         "list" | "ls" => cmd_list(&args[1..], false),
@@ -30,6 +43,7 @@ fn main() {
         "remove" | "rm" => cmd_remove(&args[1..]),
         "show" => cmd_show(&args[1..]),
         "export" => cmd_export(&args[1..]),
+        "sync" => sync::run_cli_sync(),
         "help" | "-h" | "--help" => {
             print_help();
             0
@@ -58,6 +72,8 @@ fn print_help() {
   costCraft show <id>           查看单条记录（含续费历史）
   costCraft remove <id>         删除记录
   costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
+  costCraft sync                同步账号：打开窗口读取 ChatGPT 账单页与 Google 订阅页
+                                （已登录会自动读取并关闭；首次需在窗口中登录一次）
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
 调试: COSTCRAFT_TODAY=YYYY-MM-DD 可覆盖「今天」（测试用）"#,
@@ -342,6 +358,7 @@ fn cmd_add(args: &[String]) -> i32 {
         id: id.clone(),
         name: name.clone(),
         service,
+        source: String::new(),
         plan,
         price,
         currency,
@@ -609,6 +626,9 @@ fn cmd_show(args: &[String]) -> i32 {
     println!("名称:     {}", s.name);
     if !s.service.is_empty() {
         println!("服务商:   {}", s.service);
+    }
+    if !s.source.is_empty() {
+        println!("同步来源: {}", s.source);
     }
     if !s.plan.is_empty() {
         println!("套餐:     {}", s.plan);

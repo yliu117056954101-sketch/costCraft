@@ -33,3 +33,31 @@
   - 快捷方式：`scripts/make_shortcut.py`（由 weread 项目脚本复制并改路径常量，不 junction）→ 桌面 `C:\Users\yliu1\Desktop\costCraft.lnk`（目标 `F:\_workspace\liuyang\costCraft\deliverables\costCraft.exe`），SHChangeNotify 刷缓存；IShellLinkW 回读 verify OK。
 - **验证（未动鼠标）**：`cargo test` 4 项通过；debug 离屏截图主界面：5 卡片计数 3/0/0/2/1、三条样例记录（Gemini 临期 3 天 / ChatGPT 临期 7 天 / Claude 正常 168 天）、颜色徽章与对齐正常；`COSTCRAFT_GUI_PREVIEW=add` 截图新增弹窗：表单 9 行字段齐全、周期下拉、保存/取消按钮；修复行内日期块对齐（`allocate_ui_with_layout` 122×40 right-to-left 内右对齐）；release 6,732,288 B sha256 aa11ff9b…，VersionInfo 0.2.0.0，`ExtractIconExW` 1 组图标，CLI `help`/`list` 正常。
 - **产物**：`src/gui.rs`、`build.rs`、`assets/*`、`scripts/gen_icon.py`、`scripts/make_shortcut.py`、`deliverables/costCraft.exe`（v0.2.0，gitignored，备份台账已登记）、桌面快捷方式。
+
+
+## 2026-12-29 M3 账号同步（v0.3.0）
+
+- **需求**：把已通过探针验证的「WebView2 读订阅页」做成正式功能——CLI `sync` + GUI「同步账号」按钮，自动解析 ChatGPT 与 Google 订阅信息并写入本地 `subscriptions.json`。
+- **前置改动（随 M3 一并提交）**：`Cargo.toml`/`Cargo.lock` 加 `wry = "0.58.2"`、`tao = "0.38.0"`；`src/main.rs` 加 `mod webprobe;` 与 `--web-probe [url]` 调试分支；新增 `src/webprobe.rs`（WebView2 探针：打开 URL，JS 每 2.5s 经 `window.ipc.postMessage({url,title,text})` 回传，Rust `with_ipc_handler` 覆盖写 `<data_dir>/web/web-probe.json`；Windows 下追加 `--no-sandbox`；`WebContext::new(Some(<data_dir>/web))` 登录态跨进程持久）。
+- **实现**：
+  - `src/sync.rs`（新增，~900 行含单测）：
+    - 纯函数解析：`parse_chatgpt(text) -> Result<ParsedSub, String>`、`parse_google(text)`；`ParsedSub { source, name, service, plan, price: Option<String>, currency, cycle: Option<Cycle>, expire, auto_renew }`。
+      - ChatGPT 账单页 `https://chatgpt.com/settings/billing`：套餐行 `ChatGPT <Plus|Pro|Go|Team|Business|Enterprise|Free>`；「不再续订」→ `auto_renew=false`，日期取「直至/直到/有效期至 …」后 `YYYY年M月D日`；无取消文案时按「下次续订日期/续订日期/将于…」关键词取日期 → `auto_renew=true`（**未实测分支**）；最近一笔「已支付」行（`\t` 分列）取币种+金额（去千分位逗号）；周期用 `date::add_months(已支付日, +1/+3/+12)` 与到期日比对推断，不匹配则 None。
+      - Google 订阅页 `https://myaccount.google.com/subscriptions`：方案行取含 `Google AI` 的行（如 `Google AI Pro (5 TB)`，`name` 为整行、`plan` 去 `Google ` 前缀）；「续订日期：YYYY年M月D日」→ `expire`、`auto_renew=true`；该页无金额/周期（`price=None`、`currency=""`、`cycle=None`）；解析前按「与您的 Google 账号相关联的订阅」截断，忽略该小节的「非活跃」。
+    - 拉取：单窗口顺序——加载 ChatGPT 账单页 → 连续两次轮询文本一致且解析成功 → `webview.load_url(GOOGLE_URL)` → 同法解析 → 退出；`--no-sandbox`、`WebContext(<data_dir>/web)` 同 `webprobe.rs`；单页 240s 超时（`COSTCRAFT_SYNC_TIMEOUT` 调试覆盖）；窗口标题/stdout 提示登录；超时、关窗、解析失败均不改库、退出码 1。tao `EventLoop::run` 不返回，故合并写库与退出码在事件循环内以 `ControlFlow::ExitWithCode` 完成。
+    - 合并：`apply_parsed(db, parsed, today) -> Vec<MergeOutcome>` 按 `source` 匹配——无则新建（id 数字自增，`created_at/updated_at=today`，history 记 `add` 备注「账号同步」）；有则更新 name/service/plan/expire/anchor_day/auto_renew，price/currency/cycle 仅在解析到时覆盖，**保留 note/start/history**；`expire` 变化追加 `{action:"sync", from, to, note:"账号同步"}`；无变化不动 `updated_at`、不追加历史（幂等）。
+  - `src/model.rs`：`Subscription` 增 `#[serde(default)] pub source: String`（"chatgpt"/"google"/空=手工，老数据兼容）；`RenewRecord.action` 注释补 `add / sync`。
+  - `src/main.rs`：`mod sync;`、`sync` 子命令、`print_help` 增 `sync` 说明、`cmd_add` 写 `source: ""`、`cmd_show` 显示「同步来源」。
+  - `src/gui.rs`：顶栏加「同步账号」按钮（右起：＋新增订阅 / 同步账号 / 刷新）；点击后后台线程 `Command::new(current_exe()).arg("sync")`（透传 `COSTCRAFT_DATA_DIR`、`COSTCRAFT_TODAY`），mpsc 回传结果，期间按钮显示「同步中…」禁用并 `request_repaint_after(150ms)`；结束后 `load_db()` 刷新列表并 toast「同步完成：共 N 条（…）」或失败原因；不阻塞事件循环、不碰鼠标/不抢焦点。
+- **验证**：
+  - `cargo test` 13 项全过（原 date 4 + 新增 sync 9：ChatGPT 已取消、自动续费年付/季付分支、非法文本、Google 解析与「非活跃」忽略、Google 非法文本、老数据无 source 反序列化、新建+幂等、更新保留备注/起始日/历史）；`cargo build`、`cargo build --release` 无告警。
+  - 端到端（`COSTCRAFT_DATA_DIR=F:/_workspace/liuyang/costCraft/data/private/web-probe`，复用已登录 ChatGPT+Google 的 WebView2 配置 `web-probe\web`）：
+    - 首次 `sync`：退出码 0；解析 ChatGPT Plus（不自动续费，到期 2027-01-25，PHP 982.14，月付）与 Google AI Pro (5 TB)（续订 2027-01-05，自动续费，价格/周期未知）；写库路径 `...\web-probe\subscriptions.json`；「新增 2，更新 0，未变 0」。
+    - 第二次 `sync`：退出码 0；「新增 0，更新 0，未变 2」，仍 2 条、历史不增（幂等）。
+    - 更新分支实测：把 #1 到期日改为 2027-02-25、备注/起始日填测试值后 `sync` → 「更新 1，未变 1」，#1 到期日回到 2027-01-25、note/start 保留、history 追加 `sync 2027-02-25 → 2027-01-25（账号同步）`；随后清空测试库重跑 `sync` 恢复干净 2 条。
+    - `list`：Google AI Pro (5 TB) 2027-01-05 临期≤7（7 天）、ChatGPT Plus 2027-01-25 正常（27 天，月付，982.14 PHP，不自动续费），共 2 条。
+    - 桌面端：debug 启动截图（PrintWindow）核对顶栏「刷新 / 同步账号 / ＋ 新增订阅」、两条同步记录卡片正常渲染。
+    - release：`scripts/build.ps1 -Release` → `deliverables/costCraft.exe` 7,315,968 B，sha256 `4c5e43a9c0ebc14caacfdb5464ba8eb647c52e80242506cb44149be8214e58e4`，FileVersion/ProductVersion 0.3.0.0，`ExtractIconExW` 1 组图标；release `--help`（v0.3.0）、`show 1`、`sync`（未变 2）冒烟通过。
+- **隐私**：页面文本只在内存解析、不落盘不打印（只打印 URL/标题/字符数）；fixture 全部编造；真实个人页面文本（邮箱/姓名/地址/卡尾号）未入任何文档或 git；`data/private/**` gitignored。
+- **产物**：`src/sync.rs`（新增）、`src/webprobe.rs`（新增）、`src/{main,model,gui}.rs`、`Cargo.toml`/`Cargo.lock`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.3.0，gitignored）。
+- **遗留/未实测**：ChatGPT 自动续费页面真实文案未实测（仅合成 fixture）；Google 页不给金额与周期；页面改版需维护解析规则；tao `run` 不返回故写库在事件循环内完成。
