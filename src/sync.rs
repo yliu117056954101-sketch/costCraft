@@ -1110,6 +1110,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                         plan: String::new(),
                         price: None,
                         currency: p.currency.clone(),
+                        pricing: String::new(),
+                        official_price: None,
                         cycle: None,
                         start: String::new(),
                         expire: String::new(),
@@ -1144,6 +1146,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                         plan: p.plan.clone(),
                         price: p.price.clone(),
                         currency: p.currency.clone(),
+                        pricing: String::new(),
+                        official_price: None,
                         cycle: p.cycle,
                         start: String::new(),
                         expire: p.expire.clone(),
@@ -2169,6 +2173,8 @@ Google AI Plus
             plan: "Plus".into(),
             price: Some("20.00".into()),
             currency: "USD".into(),
+            pricing: String::new(),
+            official_price: None,
             cycle: Some(Cycle::Monthly),
             start: "2027-01-01".into(),
             expire: "2028-02-09".into(),
@@ -2198,6 +2204,8 @@ Google AI Plus
             plan: "旧方案".into(),
             price: Some("9.99".into()),
             currency: "USD".into(),
+            pricing: String::new(),
+            official_price: None,
             cycle: Some(Cycle::Monthly),
             start: "2027-01-01".into(),
             expire: "2028-03-05".into(),
@@ -2574,6 +2582,33 @@ Google AI Plus
         let out3 = apply_parsed(&mut db, &[api_again], "2026-12-31");
         assert_eq!(out3[0].action, MergeAction::Unchanged);
         assert_eq!(db.subscriptions[0].total_spent.as_deref(), Some("500.00"));
+    }
+
+    #[test]
+    fn merge_official_usd_record_keeps_pricing_and_updates_actual_price() {
+        // M11：pricing=official_usd 的记录被同步更新 price/currency/expire 后，
+        // pricing/official_price 不得被改写（官方价只由用户设置）
+        let mut db = Db::default();
+        let mut official = fixture_chatgpt();
+        let out = apply_parsed(&mut db, &[official.clone()], "2026-12-29");
+        assert_eq!(out[0].action, MergeAction::Added);
+        db.subscriptions[0].pricing = "official_usd".into();
+        db.subscriptions[0].official_price = Some("20.00".into());
+        // 再同步一次（同值 + 官方价在库里）：价格字段照常更新/保持，pricing 不动
+        let out2 = apply_parsed(&mut db, &[official], "2026-12-30");
+        assert_eq!(out2[0].action, MergeAction::Unchanged);
+        assert_eq!(db.subscriptions[0].pricing, "official_usd");
+        assert_eq!(db.subscriptions[0].official_price.as_deref(), Some("20.00"));
+        // 模拟平台改价（解析出新的实际扣款）：实际扣款更新，计价基准不变
+        let mut changed = fixture_chatgpt();
+        changed.price = Some("577.62".into());
+        let out3 = apply_parsed(&mut db, &[changed], "2026-12-31");
+        assert_eq!(out3[0].action, MergeAction::Updated);
+        assert_eq!(db.subscriptions[0].price.as_deref(), Some("577.62"));
+        assert_eq!(db.subscriptions[0].pricing, "official_usd");
+        assert_eq!(db.subscriptions[0].official_price.as_deref(), Some("20.00"));
+        // 汇总仍按官方价计：20.00 × USD 汇率（此处仅验证 analyze 语义，汇率表见 cost.rs 单测）
+        assert_eq!(db.subscriptions[0].kind, "subscription");
     }
 
     #[test]

@@ -98,6 +98,55 @@ impl RateTable {
 // 解析：价格 / 汇率（全程整数，不用 f64）
 // ---------------------------------------------------------------------------
 
+/// 内置官方美元标价建议表（M11，纯函数）：按 服务商 + 套餐/名称 模糊匹配，返回建议 USD 金额。
+/// **仅作 GUI「官方价」弹窗预填与 CLI 提示，不自动写入任何记录**；老大定的口径（2026-12-29）：
+/// ChatGPT Plus = $20.00/月、Google AI Pro = $19.99/月。无匹配 → `None`（用户自填）。
+pub fn suggested_official_price(service: &str, plan: &str, name: &str) -> Option<&'static str> {
+    let s = format!("{} {} {}", service, plan, name).to_lowercase();
+    if s.contains("chatgpt") && s.contains("plus") {
+        Some("20.00")
+    } else if s.contains("google") && s.contains("ai pro") {
+        Some("19.99")
+    } else {
+        None
+    }
+}
+
+/// 设置官方美元标价（M11，纯逻辑）：校验 USD 数字并写入 `pricing = "official_usd"` / `official_price`。
+/// 只由用户设置（CLI `price set` / GUI「官方价」弹窗）；同步不改动这两个字段。
+pub fn set_official_price(sub: &mut Subscription, usd: &str) -> Result<(), String> {
+    let s = usd.trim();
+    if parse_price_cents(s).is_none() {
+        return Err("官方美元标价需为 USD 数字（如 20.00）".into());
+    }
+    sub.pricing = "official_usd".to_string();
+    sub.official_price = Some(s.to_string());
+    Ok(())
+}
+
+/// 回退按同步价格计价（M11，纯逻辑）：清空 `pricing` 与 `official_price`。
+pub fn clear_pricing_basis(sub: &mut Subscription) {
+    sub.pricing.clear();
+    sub.official_price = None;
+}
+
+/// 计价基准标签（M11）：`官方 $20.00` / `官方价未设置`（pricing=official_usd 但缺值）/ `实际`。
+pub fn pricing_label(sub: &Subscription) -> String {
+    if sub.pricing.trim() == "official_usd" {
+        match sub
+            .official_price
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => format!("官方 ${}", p),
+            None => "官方价未设置".to_string(),
+        }
+    } else {
+        "实际".to_string()
+    }
+}
+
 /// 价格字符串 → **分**（`i64`）。
 /// - 允许千分位逗号、货币符号与空格（`"$1,234.56"` → `123456`）；
 /// - 超过 2 位小数按四舍五入截到分；
@@ -421,10 +470,16 @@ pub struct ItemCost {
     pub name: String,
     /// 服务商（空则回落用名称）。
     pub service: String,
-    /// 币种（大写；空表示未填）。
+    /// 币种（大写；空表示未填）——记录自身的「实际扣款」币种（M11：官方计价时折算币种见 `basis_currency`）。
     pub currency: String,
-    /// 原价原文（仅展示）。
+    /// 原价原文（仅展示）——记录自身的「实际扣款」价格原文（M11：官方计价时为同步价，仅参考）。
     pub price_raw: String,
+    /// 计价基准（M11）：`true` = 按 `official_price`（USD）计价；`false` = 按记录自身价格字段。
+    pub official_priced: bool,
+    /// 官方美元标价原文（M11，仅 `official_priced` 时有值，如 "20.00"）。
+    pub official_price_raw: Option<String>,
+    /// 计价币种（M11）：官方计价时为 "USD"，否则同 `currency`（按币种汇总/缺汇率提示用）。
+    pub basis_currency: String,
     /// 原价（分）。
     pub price_cents: Option<i64>,
     pub cycle: Option<Cycle>,
@@ -484,6 +539,8 @@ pub struct Totals {
     pub missing_price_count: usize,
     /// 计入汇总的条数。
     pub counted_count: usize,
+    /// 按官方美元标价计价且计入汇总的条数（M11）。
+    pub official_priced_count: usize,
     pub per_currency: Vec<CurrencyTotal>,
     pub per_service: Vec<ServiceTotal>,
     /// 订阅型明细（含未计入的）。
@@ -542,6 +599,30 @@ pub fn completed_cycles(base: &str, months: i64, end: &str) -> i64 {
     count
 }
 
+/// 计价基准解析（M11，纯函数）：返回 `(计价金额原文, 计价币种, 是否官方价)`。
+/// - `pricing == "official_usd"` 且 `official_price` 为合法数字 → `(official_price, "USD", true)`；
+/// - `pricing == "official_usd"` 但官方价缺失/非法 → 回退 `(记录 price, 记录 currency, false)`（调用方标注「官方价未设置」）；
+/// - 其余（默认 `""`/`"sync"`/未知值）→ `(记录 price, 记录 currency, false)`（老数据兼容）。
+pub fn pricing_basis(sub: &Subscription) -> (Option<String>, String, bool) {
+    let raw_price = sub.price.clone();
+    let raw_cur = sub.currency.trim().to_uppercase();
+    if sub.pricing.trim() == "official_usd" {
+        if let Some(op) = sub
+            .official_price
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if parse_price_cents(op).is_some() {
+                // 官方美元标价固定按 USD 计价（注意：不是基准币种 BASE_CURRENCY=CNY）
+                return (Some(op.to_string()), "USD".to_string(), true);
+            }
+        }
+        return (raw_price, raw_cur, false);
+    }
+    (raw_price, raw_cur, false)
+}
+
 /// 月均成本（折合 CNY，分）。
 /// `None` = 不计入月均（余额型 / 一次性 / 无周期 / 缺价格 / 缺汇率）。
 /// 单条记录的公开纯函数（CLI / 桌面端走 `totals()` 批量口径；此处供单测与外部调用）。
@@ -551,8 +632,9 @@ pub fn monthly_cny(sub: &Subscription, rates: &RateTable) -> Option<Cents> {
         return None;
     }
     let months = sub.cycle?.months()?;
-    let price = parse_price_cents(sub.price.as_deref()?)?;
-    let rate = rates.fixed_rate(&sub.currency)?;
+    let (price_raw, currency, _) = pricing_basis(sub);
+    let price = parse_price_cents(price_raw.as_deref()?)?;
+    let rate = rates.fixed_rate(&currency)?;
     let cny = convert_cents(price, rate);
     Some(if months == 1 {
         cny
@@ -581,8 +663,9 @@ pub fn spent_detail(sub: &Subscription, today: &str, rates: &RateTable) -> Optio
     }
     let months = sub.cycle?.months()?;
     let base = effective_start(sub)?;
-    let price = parse_price_cents(sub.price.as_deref()?)?;
-    let rate = rates.fixed_rate(&sub.currency)?;
+    let (price_raw, currency, _) = pricing_basis(sub);
+    let price = parse_price_cents(price_raw.as_deref()?)?;
+    let rate = rates.fixed_rate(&currency)?;
     let cny = convert_cents(price, rate);
     let end = effective_end(sub, today);
     let cycles = completed_cycles(&base, months, &end);
@@ -593,6 +676,8 @@ pub fn spent_detail(sub: &Subscription, today: &str, rates: &RateTable) -> Optio
 pub fn analyze(sub: &Subscription, rates: &RateTable, today: &str) -> ItemCost {
     let currency = sub.currency.trim().to_uppercase();
     let price_raw = sub.price.clone().unwrap_or_default();
+    // 计价基准（M11）：官方美元标价（pricing=="official_usd"）优先，缺失时回退原价格字段
+    let (basis_price_raw, basis_currency, official) = pricing_basis(sub);
     let mut item = ItemCost {
         id: sub.id.clone(),
         name: sub.name.clone(),
@@ -603,9 +688,16 @@ pub fn analyze(sub: &Subscription, rates: &RateTable, today: &str) -> ItemCost {
         },
         currency: currency.clone(),
         price_raw: price_raw.clone(),
-        price_cents: parse_price_cents(&price_raw),
+        official_priced: official,
+        official_price_raw: if official {
+            basis_price_raw.clone()
+        } else {
+            None
+        },
+        basis_currency: basis_currency.clone(),
+        price_cents: parse_price_cents(&basis_price_raw.clone().unwrap_or_default()),
         cycle: sub.cycle,
-        rate_fixed: rates.fixed_rate(&currency),
+        rate_fixed: rates.fixed_rate(&basis_currency),
         monthly_cny: None,
         annual_cny: None,
         spent_cny: None,
@@ -624,20 +716,30 @@ pub fn analyze(sub: &Subscription, rates: &RateTable, today: &str) -> ItemCost {
         item.note = "一次性，不计入月均与累计".into();
         return item;
     }
+    // M11：官方计价但官方价缺失 → 回退按实际扣款计价并标注
+    if sub.pricing.trim() == "official_usd" && !official {
+        item.note = "官方价未设置，按实际扣款计价".into();
+    }
     let Some(cycle) = sub.cycle else {
-        item.note = "未设置周期，不计入月均".into();
+        if item.note.is_empty() {
+            item.note = "未设置周期，不计入月均".into();
+        }
         return item;
     };
     if item.price_cents.is_none() {
-        item.note = "缺价格，未计入汇总".into();
+        if item.note.is_empty() {
+            item.note = "缺价格，未计入汇总".into();
+        }
         return item;
     }
     if item.rate_fixed.is_none() {
-        item.note = if currency.is_empty() {
-            "缺币种（未填币种），未计入汇总".into()
-        } else {
-            format!("缺汇率 {}，未计入汇总", currency)
-        };
+        if item.note.is_empty() {
+            item.note = if basis_currency.is_empty() {
+                "缺币种（未填币种），未计入汇总".into()
+            } else {
+                format!("缺汇率 {}，未计入汇总", basis_currency)
+            };
+        }
         return item;
     }
     let months = cycle.months().unwrap_or(1);
@@ -653,12 +755,14 @@ pub fn analyze(sub: &Subscription, rates: &RateTable, today: &str) -> ItemCost {
         Some((cycles, spent)) => {
             item.cycles_done = cycles;
             item.spent_cny = Some(spent);
-            if cycles == 0 {
+            if cycles == 0 && item.note.is_empty() {
                 item.note = "未走完首个周期，累计按 0 计".into();
             }
         }
         None => {
-            item.note = "无起始日（start / created_at 均缺），累计不计".into();
+            if item.note.is_empty() {
+                item.note = "无起始日（start / created_at 均缺），累计不计".into();
+            }
         }
     }
     item.counted = true;
@@ -686,10 +790,11 @@ pub fn totals(subs: &[Subscription], rates: &RateTable, today: &str) -> Totals {
                 t.missing_price_count += 1;
             }
             if item.note.starts_with("缺汇率") || item.note.starts_with("缺币种") {
-                let cur = if item.currency.is_empty() {
+                // M11：缺的是**计价币种**的汇率（官方计价 → USD）
+                let cur = if item.basis_currency.is_empty() {
                     "（未填币种）".to_string()
                 } else {
-                    item.currency.clone()
+                    item.basis_currency.clone()
                 };
                 missing.insert(cur);
                 t.missing_records += 1;
@@ -697,6 +802,9 @@ pub fn totals(subs: &[Subscription], rates: &RateTable, today: &str) -> Totals {
         }
         if item.counted {
             t.counted_count += 1;
+            if item.official_priced {
+                t.official_priced_count += 1;
+            }
             let monthly = item.monthly_cny.unwrap_or(0);
             let annual = item.annual_cny.unwrap_or(0);
             let spent = item.spent_cny.unwrap_or(0);
@@ -704,10 +812,11 @@ pub fn totals(subs: &[Subscription], rates: &RateTable, today: &str) -> Totals {
             t.total_annual_cny += annual;
             t.total_spent_cny += spent;
 
+            // 按币种汇总用**计价币种**（M11：官方计价的记录归入 USD，按官方价金额）
             let ct = cur_map
-                .entry(item.currency.clone())
+                .entry(item.basis_currency.clone())
                 .or_insert_with(|| CurrencyTotal {
-                    currency: item.currency.clone(),
+                    currency: item.basis_currency.clone(),
                     ..Default::default()
                 });
             ct.count += 1;
@@ -779,10 +888,12 @@ pub fn monthly_breakdown(
         let Some(base) = effective_start(sub) else {
             continue;
         };
-        let Some(price) = parse_price_cents(sub.price.as_deref().unwrap_or("")) else {
+        // M11：按计价基准取金额与币种（官方美元标价优先）
+        let (basis_price, basis_cur, _) = pricing_basis(sub);
+        let Some(price) = parse_price_cents(basis_price.as_deref().unwrap_or("")) else {
             continue;
         };
-        let Some(rate) = rates.fixed_rate(&sub.currency) else {
+        let Some(rate) = rates.fixed_rate(&basis_cur) else {
             continue;
         };
         let cny = convert_cents(price, rate);
@@ -884,15 +995,16 @@ pub fn monthly_series(
         let Some(base) = effective_start(sub) else {
             continue;
         };
-        let Some(price) = parse_price_cents(sub.price.as_deref().unwrap_or("")) else {
+        // M11：按计价基准取金额与币种（官方美元标价优先）
+        let (basis_price, basis_cur, _) = pricing_basis(sub);
+        let Some(price) = parse_price_cents(basis_price.as_deref().unwrap_or("")) else {
             continue;
         };
-        let currency = sub.currency.trim().to_uppercase();
-        let Some(rate) = rates.fixed_rate(&currency) else {
-            let key = if currency.is_empty() {
+        let Some(rate) = rates.fixed_rate(&basis_cur) else {
+            let key = if basis_cur.is_empty() {
                 "（未填币种）".to_string()
             } else {
-                currency
+                basis_cur
             };
             missing.insert(key);
             continue;
@@ -997,6 +1109,8 @@ mod tests {
             plan: String::new(),
             price: price.map(|s| s.to_string()),
             currency: currency.into(),
+            pricing: String::new(),
+            official_price: None,
             cycle,
             start: start.into(),
             expire: expire.into(),
@@ -1483,5 +1597,155 @@ mod tests {
             assert_eq!(both.forecast[i].0, sa.forecast[i].0);
             assert_eq!(both.forecast[i].1, sa.forecast[i].1 + sb.forecast[i].1);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // M11 计价基准（官方美元标价 = 标准成本；实际扣款仅参考）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn pricing_basis_resolution() {
+        // 默认（""/未知）：按记录自身价格字段
+        let mut s = sub("ChatGPT Plus", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-01-06", "2027-01-06", true);
+        let (p, c, official) = pricing_basis(&s);
+        assert_eq!(p.as_deref(), Some("500.00"));
+        assert_eq!(c, "PHP");
+        assert!(!official);
+        s.pricing = "sync".into();
+        assert!(!pricing_basis(&s).2);
+        s.pricing = "whatever".into();
+        assert!(!pricing_basis(&s).2);
+        // official_usd + 合法官方价 → (official_price, USD, true)
+        s.pricing = "official_usd".into();
+        s.official_price = Some("20.00".into());
+        let (p, c, official) = pricing_basis(&s);
+        assert_eq!(p.as_deref(), Some("20.00"));
+        assert_eq!(c, "USD");
+        assert!(official);
+        // official_usd + 官方价缺失 → 回退原价格字段
+        s.official_price = None;
+        let (p, c, official) = pricing_basis(&s);
+        assert_eq!(p.as_deref(), Some("500.00"));
+        assert_eq!(c, "PHP");
+        assert!(!official);
+        // official_usd + 官方价非法 → 回退
+        s.official_price = Some("abc".into());
+        assert!(!pricing_basis(&s).2);
+        s.official_price = Some("  ".into());
+        assert!(!pricing_basis(&s).2);
+    }
+
+    #[test]
+    fn official_pricing_uses_usd_rate_and_ignores_actual_currency() {
+        // 只有 USD 汇率；记录实际扣款 PHP 500.00（无 PHP 汇率）
+        let rates = table(&[("USD", "7.1000")]);
+        let mut s = sub("ChatGPT Plus", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-01-06", "2027-01-06", true);
+        s.pricing = "official_usd".into();
+        s.official_price = Some("20.00".into());
+        let t = totals(&[s.clone()], &rates, "2026-12-29");
+        // 官方 $20.00 × 7.1000 = ¥142.00/月，年化 ¥1,704.00
+        assert_eq!(t.total_monthly_cny, 14_200);
+        assert_eq!(t.total_annual_cny, 170_400);
+        assert_eq!(t.official_priced_count, 1);
+        assert!(t.missing_currencies.is_empty(), "PHP 不再参与折算，不应缺汇率");
+        // 逐条明细：计价币种 USD、官方价原文、实际扣款原文保留
+        let it = &t.items[0];
+        assert!(it.official_priced);
+        assert_eq!(it.official_price_raw.as_deref(), Some("20.00"));
+        assert_eq!(it.basis_currency, "USD");
+        assert_eq!(it.currency, "PHP");
+        assert_eq!(it.price_raw, "500.00");
+        // 按币种汇总归入 USD（按官方价金额）
+        assert_eq!(t.per_currency.len(), 1);
+        assert_eq!(t.per_currency[0].currency, "USD");
+        // 月均/累计纯函数口径一致
+        assert_eq!(monthly_cny(&s, &rates), Some(14_200));
+        assert_eq!(annual_cny(&s, &rates), Some(170_400));
+    }
+
+    #[test]
+    fn official_price_missing_falls_back_and_is_marked() {
+        let rates = table(&[("PHP", "0.1280")]);
+        let mut s = sub("ChatGPT Plus", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-01-06", "2027-01-06", true);
+        s.pricing = "official_usd".into();
+        s.official_price = None;
+        let t = totals(&[s], &rates, "2026-12-29");
+        // 回退按实际扣款计价：500 × 0.1280 = ¥64.00/月
+        assert_eq!(t.total_monthly_cny, 6_400);
+        assert_eq!(t.official_priced_count, 0);
+        let it = &t.items[0];
+        assert!(!it.official_priced);
+        assert!(it.note.contains("官方价未设置"), "note={}", it.note);
+        assert!(it.counted, "回退后仍应计入汇总");
+    }
+
+    #[test]
+    fn official_pricing_excluded_when_usd_rate_missing() {
+        // 官方计价只需 USD 汇率；无 USD 汇率 → 缺汇率 USD（而非 PHP）
+        let rates = table(&[("PHP", "0.1280")]);
+        let mut s = sub("ChatGPT Plus", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-01-06", "2027-01-06", true);
+        s.pricing = "official_usd".into();
+        s.official_price = Some("20.00".into());
+        let t = totals(&[s], &rates, "2026-12-29");
+        assert_eq!(t.missing_currencies, vec!["USD".to_string()]);
+        assert!(!t.items[0].counted);
+        assert!(t.items[0].note.contains("缺汇率 USD"), "note={}", t.items[0].note);
+    }
+
+    #[test]
+    fn monthly_series_uses_official_pricing() {
+        let rates = table(&[("USD", "7.1000")]);
+        let mut s = sub("ChatGPT Plus", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-12-05", "2027-06-05", true);
+        s.pricing = "official_usd".into();
+        s.official_price = Some("20.00".into());
+        let series = monthly_series(&[s], &rates, "2026-12-29", 2, 2);
+        // 起始当月即扣：2026-11 无扣费（起始日 12-05 在 12 月）；2026-12 实际 ¥142.00
+        assert_eq!(series.missing_currencies, Vec::<String>::new());
+        let actual: Vec<(String, i128)> = series.actual.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert_eq!(actual, vec![("2026-11".into(), 0), ("2026-12".into(), 14_200)]);
+        let fc: Vec<(String, i128)> = series.forecast.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert_eq!(fc, vec![("2027-01".into(), 14_200), ("2027-02".into(), 14_200)]);
+    }
+
+    #[test]
+    fn set_and_clear_official_price_helpers() {
+        let mut s = sub("ChatGPT Plus", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-01-06", "2027-01-06", true);
+        // 非法输入 → Err 且不改动（"-5" 经 parse_price_cents 剥离符号后为 5.00，视作合法 5 美元，
+        // 与价格字段「允许货币符号/千分位」口径一致；负数语义不存在——符号会被剥离）
+        assert!(set_official_price(&mut s, "abc").is_err());
+        assert!(set_official_price(&mut s, "").is_err());
+        assert_eq!(s.pricing, "");
+        assert!(s.official_price.is_none());
+        // 合法 → 写入 pricing 与 official_price
+        set_official_price(&mut s, "20.00").unwrap();
+        assert_eq!(s.pricing, "official_usd");
+        assert_eq!(s.official_price.as_deref(), Some("20.00"));
+        // 千分位/符号兼容：$1,234.5 → 合法
+        set_official_price(&mut s, "$1,234.5").unwrap();
+        assert_eq!(s.official_price.as_deref(), Some("$1,234.5"));
+        // 清除 → 回退
+        clear_pricing_basis(&mut s);
+        assert_eq!(s.pricing, "");
+        assert!(s.official_price.is_none());
+    }
+
+    #[test]
+    fn pricing_label_variants() {
+        let mut s = sub("A", Some("500.00"), "PHP", Some(Cycle::Monthly), "2026-01-06", "2027-01-06", true);
+        assert_eq!(pricing_label(&s), "实际");
+        s.pricing = "official_usd".into();
+        s.official_price = Some("19.99".into());
+        assert_eq!(pricing_label(&s), "官方 $19.99");
+        s.official_price = None;
+        assert_eq!(pricing_label(&s), "官方价未设置");
+    }
+
+    #[test]
+    fn suggested_official_price_matches_builtin_table() {
+        assert_eq!(suggested_official_price("OpenAI", "Plus", "ChatGPT Plus"), Some("20.00"));
+        assert_eq!(suggested_official_price("OpenAI", "", "ChatGPT Plus"), Some("20.00"));
+        assert_eq!(suggested_official_price("Google", "AI Pro (5 TB)", "Google AI Pro (5 TB)"), Some("19.99"));
+        assert_eq!(suggested_official_price("腾讯", "Buddy One VIP", "WorkBuddy Buddy One VIP"), None);
+        assert_eq!(suggested_official_price("DeepSeek", "", "DeepSeek 余额"), None);
     }
 }

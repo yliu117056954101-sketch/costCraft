@@ -90,6 +90,14 @@ pub struct Subscription {
     pub price: Option<String>,
     #[serde(default)]
     pub currency: String,
+    /// 计价基准（M11）：`""` / `"sync"` = 按现有价格字段计价（默认，老数据兼容）；
+    /// `"official_usd"` = 按官方美元标价计价（`official_price`，币种固定 USD；
+    /// 同步拉到的 price/currency 照常更新，作为「实际扣款」参考展示，不参与月均/年化/累计）
+    #[serde(default)]
+    pub pricing: String,
+    /// 官方美元标价（M11）：USD 数字字符串（如 "20.00"）；只由用户设置（CLI `price set` / GUI），同步不改写
+    #[serde(default)]
+    pub official_price: Option<String>,
     #[serde(default)]
     pub cycle: Option<Cycle>,
     #[serde(default)]
@@ -467,6 +475,8 @@ mod tests {
             plan: "Plus".into(),
             price: Some("20.00".into()),
             currency: "USD".into(),
+            pricing: String::new(),
+            official_price: None,
             cycle: Some(Cycle::Monthly),
             start: String::new(),
             expire: "2027-02-01".into(),
@@ -547,6 +557,20 @@ mod tests {
             ]
         );
         assert!(!w.iter().any(|p| p.to_string_lossy().contains("Roaming")));
+    }
+
+    #[test]
+    fn old_data_without_pricing_fields_defaults() {
+        // M11：老数据 JSON 没有 pricing / official_price 字段 → serde default（"" / None）
+        let old = r#"{"id":"1","name":"旧记录","expire":"2027-02-01","auto_renew":true}"#;
+        let sub: Subscription = serde_json::from_str(old).unwrap();
+        assert_eq!(sub.pricing, "");
+        assert_eq!(sub.official_price, None);
+        // 带字段的正常反序列化
+        let with_pricing = r#"{"id":"2","name":"ChatGPT Plus","expire":"2027-02-01","auto_renew":true,"pricing":"official_usd","official_price":"20.00"}"#;
+        let sub2: Subscription = serde_json::from_str(with_pricing).unwrap();
+        assert_eq!(sub2.pricing, "official_usd");
+        assert_eq!(sub2.official_price.as_deref(), Some("20.00"));
     }
 
     #[test]

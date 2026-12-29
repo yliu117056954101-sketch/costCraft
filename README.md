@@ -46,7 +46,7 @@
 - **工具行**：左侧分段筛选（全部 / 已过期 / 今天到期 / 临期 / 正常 / 余额，选中白底 + 主色粗体字）；中间搜索框按名称 / 服务商 / 套餐 / 备注即时过滤（带 × 清除）；右侧「N 条」+「今天 YYYY-MM-DD」。
 - **记录卡片（订阅型）**：左侧状态色头像块（服务商首字母/首字）+ 名称（粗体）+ 状态徽章；第二行 meta 改灰底 chips（服务商 / 套餐 / 周期 / 价格+币种 / 自动续费·不自动续费）；备注单独一行；右侧「到期日」标签 + 彩色日期 + 倒计时胶囊（还有 N 天 / 已过 N 天 / 今天到期）+「续费（浅主色底）/ 编辑（描边）/ 删除（描边，悬停变红）」按钮组；卡片悬停时主色描边微亮。
 - **记录卡片（余额型，DeepSeek 等）**：左侧青绿色「¥」头像块 + 名称（如 `DeepSeek 余额`）+ 青绿色「余额」徽章；chips 为 `DeepSeek` / `充值余额` / `最后同步 YYYY-MM-DD`；备注单独一行；右侧不显示到期日/倒计时——小标签「充值余额」+ 大号粗体青绿色 `¥<余额> CNY` + 小字 `累计消费 ¥<累计> CNY`（无则不显示），操作按钮只有 `编辑` / `删除`（无「续费」；DeepSeek 卡额外有 `Key` / `Key ✓` 按钮——打开 API Key 设置弹窗（v0.10.0），已配置时显示对勾）。「全部」里余额型排在列表底部（订阅型按剩余天数升序在前）；点「余额」KPI 或分段「余额」只看余额型。编辑余额型为简化弹窗（只可改名称 / 服务商 / 备注，余额与累计消费由同步更新）。
-- **花费视图（M7 / M8）**：4 张 KPI 卡（总月均 / 总年化 / 累计已花费 / 缺汇率记录）+ 按服务占比条 + **「支出趋势」柱状图（M8：近 6 个月实际 = 主色实心条，未来 6 个月预计 = 浅色描边条，柱顶千分位金额，hover 精确值，x 轴 `YY-MM` 短标签，图下口径说明）** + 逐条明细表 + 余额型单列 + 汇率表编辑弹窗。
+- **花费视图（M7 / M8 / M11）**：4 张 KPI 卡（总月均 / 总年化 / 累计已花费 / 缺汇率记录）+ 按服务占比条 + **「支出趋势」柱状图（M8：近 6 个月实际 = 主色实心条，未来 6 个月预计 = 浅色描边条，柱顶千分位金额，hover 精确值，x 轴 `YY-MM` 短标签，图下口径说明）** + 逐条明细表（M11：含「计价」列——`官方 $20.00` 主色 / `实际`，与「实际扣款」列；行尾「官方价 / 官方价 ✓」小按钮打开官方美元标价弹窗，预填内置建议值，可清除回退）+ 余额型单列 + 汇率表编辑弹窗。编辑订阅弹窗（订阅型）新增「计价基准」选项：按同步价格 / 官方美元标价（+ USD 金额输入）。
 - **弹窗**：遮罩（墨色半透明）+ 圆角 16 白卡 + 阴影；新增/编辑订阅为「标签在上、输入在下」两列网格（名称* 服务商 / 套餐 价格+币种 / 计费周期 起始日 / 到期日* 自动续费开关 / 备注整行），余额型编辑为「编辑余额记录」简化表单（名称* 服务商 / 备注）；右上 × 关闭，校验错误为浅红底小条，底部右对齐 `取消` / `保存`；删除确认为同风格卡片 + 红色实底「确认删除」。`Esc` 或点遮罩可关闭弹窗。
 - **Toast**：右下角浮动胶囊（绿点成功 / 红点失败 + 文案），不占布局不顶动内容，约 4 秒自动消失；同步进度/结果同样走 Toast。
 - **空状态**：无记录时居中圆形「＋」插画 + 引导 + 主按钮「＋ 新增第一条订阅」；筛选/搜索无结果时显示「没有匹配的记录」+「清除筛选」。
@@ -96,6 +96,11 @@ costCraft key <set|clear|list>
                               key set deepseek sk-...    设置 DeepSeek API Key（需 sk- 开头）
                               key clear deepseek         清除 DeepSeek API Key
                               key list                   列出已配置 / 未配置（脱敏）
+costCraft price <set|clear|list>
+                              计价基准管理（M11，官方美元标价 = 标准成本；实际扣款仅参考）
+                              price set 1 20.00    设 #1 官方美元标价 $20.00（校验数字）
+                              price clear 1        #1 回退按同步价格计价
+                              price list           列出所有记录的计价基准（官方价 / 实际价）
 costCraft cost [--by-month] [--trend N] [--forecast M]
                               花费报表：多币种统一折算成人民币（CNY）
                               总月均 / 总年化 / 累计已花费（保守口径）/ 按币种 / 按服务占比 / 逐条明细
@@ -141,7 +146,7 @@ costCraft sync
   - 读（`load_db`）：在候选目录里找存在的 `subscriptions.json`，取 mtime 最新的一份（同 mtime 取靠前候选）；都不存在 → 空库；
   - 写（`save_db`）：按候选顺序尝试（建目录 → 写临时文件 → rename 原子替换），第一个成功的落盘并在 `sync` 输出里打印**实际写入路径**；全失败才报错。
   - 内含个人价格/订阅信息，**不入 git**（`deliverables/costCraft-data/` 与 `backup/*.exe` 均已 gitignore）。
-- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|editbal|confirm|toast|toast_err|formerr|cost|cost_rate|apikey` 启动即打开对应弹窗/Toast/表单错误态/花费视图/汇率编辑弹窗/API Key 设置弹窗（**存在该环境变量即禁用自动同步**，截图/演示用），`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
+- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|editbal|confirm|toast|toast_err|formerr|cost|cost_rate|apikey|price` 启动即打开对应弹窗/Toast/表单错误态/花费视图/汇率编辑弹窗/API Key 设置弹窗/官方美元标价弹窗（**存在该环境变量即禁用自动同步**，截图/演示用），`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
 - **样例**：`data/subscriptions.example.json`（虚构数据，入库作 fixture）：3 条（ChatGPT Plus 月付自动续、Gemini Advanced 月付已取消续费、Claude Pro 年付）；`data/rates.example.json`（虚构汇率表，入库作 fixture）：USD `7.1000` / PHP `0.1280`。**真实汇率表不入库**（`.gitignore` 已排除 `/data/rates*.json`，保留 `!data/rates.example.json`）。
 
 ## 四、数据模型（`subscriptions.json` v1）
@@ -307,6 +312,18 @@ costCraft rate rm <CUR>         删除某币种汇率
 - **静默同步**：`sync` 窗口默认开在屏幕外（`LogicalPosition(-3400,-2400)`），登录态有效时全程无感（不抢前台、不占屏幕），读完自动关窗；`need_onscreen` 置位（任一家未登录/需要操作）时把窗口移回屏幕内 `(100,100)` 等待登录——即「登录一次、之后长时间无感同步」。`--show` 强制屏幕内（调试）。
 - **已知限制**：API Key 在本机明文存于 `keys.json`（个人电脑、数据目录与订阅数据同级别敏感，均已 gitignore）；DeepSeek 官方接口同样有约 5 分钟延迟；其余三家仍需网页登录态（WebView2 profile 持久化），暂无官方账单 API。
 
+## 四·补4、M11 计价基准——官方美元标价（v0.11.0）
+
+> 老大定的口径（2026-12-29）：ChatGPT Plus（$20/月）、Google AI Pro（$19.99/月）这类订阅**按官方公开美元标价折算人民币**作为「标准成本」，**实际扣款（如 PHP 渠道价）只作参考展示**，稍有误差没关系。代码位置：`src/model.rs` 的 `pricing` / `official_price` 字段、`src/cost.rs` 的 `pricing_basis` / `set_official_price` / `suggested_official_price`、`src/main.rs` 的 `cmd_price`、`src/gui.rs` 的 `price_modal`。
+
+- **每条记录的计价基准**：`pricing`（`""`/`"sync"` = 按同步价格字段计价，默认，老数据兼容；`"official_usd"` = 按官方美元标价）与 `official_price`（USD 数字字符串，如 `"20.00"`）。`pricing == "official_usd"` 时月均/年化/累计/按币种汇总/趋势**全部按官方价 × USD 汇率**计算；同步拉到的 `price`/`currency` 照常更新，作为「实际扣款」参考展示，不参与折算。`official_price` 缺失/非法时回退按原价格字段计价，明细标注「官方价未设置」。余额型与一次性不受影响（照旧不计月均）。
+- **同步不改计价基准**：`apply_parsed` 只更新实际扣款字段（price/currency/expire 等），**从不改写 `pricing` / `official_price`**（官方价只由用户设置）；同步新建的记录 `pricing = ""`。
+- **缺汇率规则（M11 简化）**：官方计价条目只需要 **USD** 汇率；PHP 等原币种汇率不再需要（缺汇率提示按计价币种报）。老大可以 `rate rm PHP`。
+- **CLI**：`costCraft price set <id> <usd>`（校验数字，余额型拒绝）、`price clear <id>`、`price list`（逐条列 计价基准 / 实际扣款 / 周期）；`cost` 报表逐条明细加「计价」列（`官方 $20.00` / `官方价未设置` / `实际`）与「实际扣款」列，有官方价条目时汇总行追加「（计价基准：官方美元标价（N 条）；实际扣款仅供参考，略有误差属渠道/地区差价）」。
+- **GUI**：花费视图逐条明细行含「计价」列（官方价主色粗体）与「实际扣款」列；行尾「官方价 / 官方价 ✓」按钮 → 弹窗输入 USD 金额（预填内置建议值，可「清除（回退实际价）」）；编辑订阅弹窗（订阅型）加「计价基准」选项（按同步价格 / 官方美元标价 + USD 输入）。内置建议表（代码常量，仅预填，不自动写入）：ChatGPT Plus → $20.00、Google AI Pro → $19.99。
+- **老大实际操作指南（两步）**：① 桌面端进「花费」视图 → ChatGPT Plus 行点「官方价」→ 填 `20.00` 保存；Google AI Pro 行点「官方价」→ 填 `19.99` 保存（CLI 等价：`costCraft price set 1 20.00`、`price set 2 19.99`）；② `costCraft rate rm PHP`（PHP 渠道价不再参与折算）。此后 `cost` / 花费视图的月均/年化/累计即按官方美元标价（标准成本）口径；同步照常刷新实际扣款，不影响数字。
+- **已知限制**：官方标价是「当前公开价」，平台调价后需手动 `price set` 更新（官方价可随时改）；官方价与实际扣款的差值不计入任何统计（纯展示）；周期仍沿用记录 `cycle`（官方价按该周期折算月均）。
+
 ## 六、边界、已知限制与风险
 
 1. **数据敏感**：订阅记录、价格、到期日只存本机；`data/subscriptions*.json`、`data/private/` 被 `.gitignore` 排除；日志与终端输出不打印邮箱/姓名/地址/卡号等页面内容；账号同步只读取**当前登录账号可见的订阅页文字**，不代管账号密码、不保存页面文本（`--web-probe` 调试探针除外，落盘仅在本地 `data/private`）。
@@ -344,4 +361,5 @@ costCraft rate rm <CUR>         删除某币种汇率
 - [x] M7.1 修复分段控件 interact id 撞车（2026-12-29，v0.9.1）：egui 0.38 匿名子 Ui 的 scope_id 全是父 scope_id + `"child"`，顶栏「订阅/花费」切换与下方筛选行的 `segmented` interact id 撞车致「花费」不可点；修复 = `segmented` 增 `id_salt` 参数、`segment_id(scope_id, salt, i)` 纯函数、两调用点分别传 `"view_toggle"`/`"filter_seg"`；`cargo test` 60 项全过（新增 3 项 id 唯一性/不 panic/同 Ui 不同 id）；release exe 7,618,048 B（sha256 `79d94478…`，FileVersion 0.9.1.0）；旧 0.9.0 被运行中窗口占用 Move 到 `backup/costCraft-v0.9.0.exe`
 - [x] M9 发布 GitHub（2026-12-29，v0.9.0）：隐私脱敏（真实订阅金额/日期/用户名路径 → 虚构值）后推送 GitHub 并发 Release（详见 `memory/MEMORY.md` 留痕）
 - [x] M10 让同步更省事（2026-12-29，v0.10.0）：见「四·补3」——DeepSeek 官方 API 余额直连（`src/keys.rs` 凭据存储 + `key set/clear/list` CLI + GUI `Key` 按钮/`apikey` 弹窗，Key 无效自动回退网页）、静默同步（窗口默认屏幕外 `-3400,-2400`，需要登录才移回屏幕内）、合并规则修复（API 路径保留 `total_spent`、写 `balance_granted/balance_topup` 且幂等）；`cargo test` 64 项全过；e2e mock（本地 mock 200 → API 直连不开 DeepSeek 网页、余额/赠金/充值入库且累计消费保留；mock 401 → 自动回退网页流程）
+- [x] M11 计价基准——官方美元标价（2026-12-29，v0.11.0）：见「四·补4」——`Subscription` 增 `pricing` / `official_price`（serde default，老数据兼容）；花费全口径（月均/年化/累计/按币种/趋势）按计价基准解析（官方 USD 标价优先，缺失回退并标注）；同步不改写计价基准；CLI `price set/clear/list` + `cost` 报表「计价/实际扣款」列；GUI 花费明细「官方价」按钮/弹窗（预填建议表 ChatGPT Plus $20.00 / Google AI Pro $19.99）+ 编辑弹窗计价基准选项；`cargo test` 74 项全过（+10）；e2e `cost-m11`（官方价条目按 USD 计、PHP 实际价只展示、`rate rm PHP` 后无缺汇率提示）实测与手算一致
 - [ ] M11（待定）提醒通知 / 托盘等（按需）

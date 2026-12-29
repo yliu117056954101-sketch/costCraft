@@ -4,7 +4,7 @@
 //! 功能：订阅列表（状态/到期/筛选/搜索）+ 新增/编辑/续费/删除 + 同步账号 + 本地 JSON 持久化
 //! + 花费视图（M7：多币种统一折算人民币 CNY，手动汇率表）。
 //! 数据与命令行共用 `model`（`COSTCRAFT_DATA_DIR` 覆盖；默认三级回退见 model.rs）。
-//! 开发开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|formerr|cost|cost_rate|apikey` 启动即打开对应弹窗/视图；
+//! 开发开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|formerr|cost|cost_rate|apikey|price` 启动即打开对应弹窗/视图；
 //! `COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框。
 
 use crate::cost;
@@ -728,6 +728,10 @@ struct FormState {
     plan: String,
     price: String,
     currency: String,
+    /// 计价基准（M11）：0 = 按同步价格（pricing=""），1 = 官方美元标价（pricing="official_usd"）
+    pricing_idx: usize,
+    /// 官方美元标价输入（M11，USD 数字字符串）
+    official_price: Option<String>,
     cycle_idx: usize,
     start: String,
     expire: String,
@@ -746,6 +750,8 @@ impl FormState {
             plan: String::new(),
             price: String::new(),
             currency: String::new(),
+            pricing_idx: 0,
+            official_price: None,
             cycle_idx: 1, // 默认月付
             start: String::new(),
             expire: String::new(),
@@ -777,6 +783,8 @@ impl FormState {
             plan: s.plan.clone(),
             price: s.price.clone().unwrap_or_default(),
             currency: s.currency.clone(),
+            pricing_idx: if s.pricing == "official_usd" { 1 } else { 0 },
+            official_price: s.official_price.clone(),
             cycle_idx,
             start: s.start.clone(),
             expire: s.expire.clone(),
@@ -813,6 +821,30 @@ impl ApiKeyForm {
         ApiKeyForm {
             service: service.to_string(),
             input: String::new(),
+            error: String::new(),
+        }
+    }
+}
+
+/// 官方美元标价弹窗表单（M11）：设官方 USD 价（pricing = official_usd），预填内置建议值。
+struct PriceForm {
+    sub_id: String,
+    name: String,
+    input: String,
+    error: String,
+}
+
+impl PriceForm {
+    fn for_sub(s: &Subscription) -> Self {
+        let suggest = cost::suggested_official_price(&s.service, &s.plan, &s.name);
+        PriceForm {
+            sub_id: s.id.clone(),
+            name: s.name.clone(),
+            input: s
+                .official_price
+                .clone()
+                .or_else(|| suggest.map(|v| v.to_string()))
+                .unwrap_or_default(),
             error: String::new(),
         }
     }
@@ -865,6 +897,8 @@ pub struct GuiApp {
     form: Option<FormState>,
     /// API Key 设置弹窗（M10）。
     key_form: Option<ApiKeyForm>,
+    /// 官方美元标价弹窗（M11）。
+    price_form: Option<PriceForm>,
     confirm_delete: Option<(String, String)>,
     toast: Option<Toast>,
     last_focused: Option<bool>,
@@ -893,6 +927,7 @@ impl GuiApp {
             rate_form: None,
             form: None,
             key_form: None,
+            price_form: None,
             confirm_delete: None,
             toast: None,
             last_focused: None,
@@ -938,6 +973,12 @@ impl GuiApp {
                 "apikey" => {
                     // 截图核对用：打开 DeepSeek API Key 设置弹窗（带已存 key 的脱敏提示）
                     app.key_form = Some(ApiKeyForm::new("deepseek"));
+                }
+                "price" => {
+                    // 截图核对用：打开第一条订阅型记录的「官方美元标价」弹窗（预填建议值）
+                    if let Some(s) = app.db.subscriptions.iter().find(|s| !s.is_balance()) {
+                        app.price_form = Some(PriceForm::for_sub(s));
+                    }
                 }
                 "cost" => {
                     // 截图核对用：直接进入花费视图
@@ -1040,6 +1081,20 @@ impl GuiApp {
             }
         };
         let cycle = Self::cycle_of(form.cycle_idx);
+        // M11：计价基准（订阅型才可设官方美元标价）
+        let (pricing, official_price) = if form.pricing_idx == 1 {
+            let op = form.official_price.clone().unwrap_or_default();
+            let op = op.trim().to_string();
+            if op.is_empty() {
+                return Err("已选官方美元标价：请填写 USD 金额（如 20.00）".into());
+            }
+            match crate::cost::parse_price_cents(&op) {
+                Some(_) => ("official_usd".to_string(), Some(op)),
+                None => return Err("官方美元标价需为 USD 数字（如 20.00）".into()),
+            }
+        } else {
+            (String::new(), None)
+        };
         let anchor = date::parse(&expire).map(|(_, _, d)| d);
         if let Some(id) = &form.id {
             let Some(sub) = self.db.subscriptions.iter_mut().find(|s| &s.id == id) else {
@@ -1050,6 +1105,8 @@ impl GuiApp {
             sub.plan = form.plan.trim().to_string();
             sub.price = price_opt;
             sub.currency = form.currency.trim().to_uppercase();
+            sub.pricing = pricing;
+            sub.official_price = official_price;
             sub.cycle = cycle;
             sub.start = start;
             sub.expire = expire;
@@ -1079,6 +1136,8 @@ impl GuiApp {
                 plan: form.plan.trim().to_string(),
                 price: price_opt,
                 currency: form.currency.trim().to_uppercase(),
+                pricing,
+                official_price,
                 cycle,
                 start,
                 expire: expire.clone(),
@@ -1866,27 +1925,52 @@ impl GuiApp {
         }
         let avail = ui.available_width();
         let gap = 12.0f32;
-        let w_price = 84.0f32;
-        let w_cur = 96.0f32;
+        let w_basis = 84.0f32; // 计价基准（官方 $20.00 / 实际）
+        let w_actual = 110.0f32; // 实际扣款（同步价 + 币种）
         let w_rate = 68.0f32;
         let w_month = 96.0f32;
         let w_annual = 104.0f32;
         let w_spent = 104.0f32;
-        let fixed = w_price + w_cur + w_rate + w_month + w_annual + w_spent + gap * 6.0;
-        let w_name = (avail - fixed).max(120.0);
-        let widths = [w_name, w_price, w_cur, w_rate, w_month, w_annual, w_spent];
+        let w_btn = 72.0f32; // 官方价按钮
+        let fixed =
+            w_basis + w_actual + w_rate + w_month + w_annual + w_spent + w_btn + gap * 7.0;
+        let w_name = (avail - fixed).max(110.0);
         let header = [
-            "名称".to_string(),
-            "原价".to_string(),
-            "币种".to_string(),
-            "汇率".to_string(),
-            "折合月均".to_string(),
-            "折合年化".to_string(),
-            "累计已花费".to_string(),
+            "名称",
+            "计价",
+            "实际扣款",
+            "汇率",
+            "折合月均",
+            "折合年化",
+            "累计已花费",
+            "基准",
         ];
-        let all_right = vec![false, true, false, false, true, true, true];
-        let all_bold = vec![false, false, false, false, false, false, false];
-        table_row(ui, p, &header, &widths, &all_bold, &all_right, p.muted);
+        let ws = [
+            w_name, w_basis, w_actual, w_rate, w_month, w_annual, w_spent, w_btn,
+        ];
+        let aligns = [false, false, true, false, true, true, true, true];
+        // 表头（painter 版，与原 table_row 视觉一致）
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (i, h) in header.iter().enumerate() {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ws[i], 18.0), Sense::hover());
+                ui.painter().text(
+                    if aligns[i] {
+                        r.right_center()
+                    } else {
+                        r.left_center()
+                    },
+                    if aligns[i] {
+                        Align2::RIGHT_CENTER
+                    } else {
+                        Align2::LEFT_CENTER
+                    },
+                    *h,
+                    f_reg(11.5),
+                    p.muted,
+                );
+            }
+        });
         let line_rect = Rect::from_min_size(
             Pos2::new(ui.min_rect().left(), ui.min_rect().bottom() + 2.0),
             Vec2::new(avail, 1.0),
@@ -1894,18 +1978,27 @@ impl GuiApp {
         ui.painter().rect_filled(line_rect, 0.0, p.border);
         ui.add_space(6.0);
         for it in &t.items {
-            let cur = if it.currency.is_empty() {
-                "-".to_string()
-            } else if it.counted {
-                it.currency.clone()
+            // M11：计价基准列——官方 $20.00（主色）/ 官方价未设置（琥珀）/ 实际
+            let (basis, basis_col, basis_bold) = if it.official_priced {
+                (
+                    format!("官方 ${}", it.official_price_raw.clone().unwrap_or_default()),
+                    p.accent,
+                    true,
+                )
+            } else if it.note.contains("官方价未设置") {
+                ("官方价未设置".to_string(), p.amber, false)
             } else {
-                format!("{}（{}）", it.currency, short_note(&it.note))
+                ("实际".to_string(), p.sub, false)
             };
-            let price = if it.price_raw.trim().is_empty() {
+            // 实际扣款列 = 记录自身价格 + 币种（官方计价时为同步价，仅参考）
+            let actual = if it.price_raw.trim().is_empty() {
                 "-".to_string()
-            } else {
+            } else if it.currency.is_empty() {
                 it.price_raw.trim().to_string()
+            } else {
+                format!("{} {}", it.price_raw.trim(), it.currency)
             };
+            let actual_col = if it.official_priced { p.muted } else { p.ink };
             let rate = match it.rate_fixed {
                 Some(f) => cost::format_rate_fixed(f),
                 None => {
@@ -1929,24 +2022,47 @@ impl GuiApp {
                 .map(cost::fmt_cny)
                 .unwrap_or_else(|| "—".to_string());
             let name = format!("#{} {}", it.id, it.name);
-            let bold = vec![true, false, false, false, true, false, false];
-            table_row(
-                ui,
-                p,
-                &[
-                    clip_text(&name, w_name, 12.5),
-                    price,
-                    cur,
-                    rate,
-                    m,
-                    a,
-                    sp,
-                ],
-                &widths,
-                &bold,
-                &all_right,
-                p.ink,
-            );
+            let row_h = 30.0f32;
+            let mut basis_clicked = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let texts: [(String, f32, Color32, bool, bool); 7] = [
+                    (clip_text(&name, w_name, 12.5), w_name, p.ink, true, false),
+                    (clip_text(&basis, w_basis, 12.0), w_basis, basis_col, basis_bold, false),
+                    (clip_text(&actual, w_actual, 12.0), w_actual, actual_col, false, true),
+                    (rate, w_rate, p.sub, false, false),
+                    (m, w_month, p.ink, true, true),
+                    (a, w_annual, p.sub, false, true),
+                    (sp, w_spent, p.sub, false, true),
+                ];
+                for (txt, w, col, bold, right) in texts {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                    let font = if bold { f_bold(12.0) } else { f_reg(12.0) };
+                    ui.painter().text(
+                        if right { r.right_center() } else { r.left_center() },
+                        if right {
+                            Align2::RIGHT_CENTER
+                        } else {
+                            Align2::LEFT_CENTER
+                        },
+                        txt,
+                        font,
+                        col,
+                    );
+                }
+                // 官方价按钮（订阅型行才有；已设置显示对勾）
+                let had = it.official_priced;
+                let label = if had { "官方价 ✓" } else { "官方价" };
+                let kind = if had { BtnKind::SoftAccent } else { BtnKind::Outline };
+                if button_sized(ui, label, kind, true, 24.0, 8.0, 11.0) {
+                    basis_clicked = true;
+                }
+            });
+            if basis_clicked {
+                if let Some(sub) = self.db.subscriptions.iter().find(|s| s.id == it.id) {
+                    self.price_form = Some(PriceForm::for_sub(sub));
+                }
+            }
         }
     }
 
@@ -2266,6 +2382,9 @@ impl GuiApp {
         let mut cancel = false;
         let mut closed = false;
         let mut cycle_idx = form.cycle_idx;
+        // M11：计价基准局部变量（Grid 闭包内可变，结束后写回 form）
+        let mut pricing_idx = form.pricing_idx;
+        let mut official_price_str = form.official_price.clone().unwrap_or_default();
         let modal = egui::Modal::new(egui::Id::unique("costcraft_form_modal"))
             .backdrop_color(Color32::from_rgba_unmultiplied(15, 20, 38, 150))
             .frame(
@@ -2383,8 +2502,42 @@ impl GuiApp {
                             });
                         });
                         ui.end_row();
+
+                        // M11：计价基准（订阅型）——按同步价格 / 官方美元标价（+ USD 金额）
+                        field(ui, p, "计价基准", |ui| {
+                            ui.horizontal(|ui| {
+                                segmented(ui, p, &["按同步价格", "官方美元标价"], &mut pricing_idx, "pricing_seg");
+                                if pricing_idx == 1 {
+                                    ui.add_space(8.0);
+                                    text_input(ui, &mut official_price_str, "USD，如 20.00", 104.0);
+                                }
+                            });
+                            if pricing_idx == 1 {
+                                ui.add_space(4.0);
+                                let sug = cost::suggested_official_price(
+                                    &form.service,
+                                    &form.plan,
+                                    &form.name,
+                                );
+                                ui.label(rtxt(
+                                    match sug {
+                                        Some(v) => format!("内置建议 ${}/月；官方价 = 标准成本，同步价格仅作实际扣款参考", v),
+                                        None => "官方价 = 标准成本，同步价格仅作实际扣款参考".to_string(),
+                                    },
+                                    11.0,
+                                    p.muted,
+                                ));
+                            }
+                        });
+                        ui.end_row();
                     });
                 form.cycle_idx = cycle_idx;
+                form.pricing_idx = pricing_idx;
+                form.official_price = if pricing_idx == 1 {
+                    Some(official_price_str.clone())
+                } else {
+                    None
+                };
                 ui.add_space(14.0);
                 field(ui, p, "备注", |ui| {
                     text_input(ui, &mut form.note, "可选，如优惠信息 / 取消原因", 560.0);
@@ -2626,6 +2779,172 @@ impl GuiApp {
         }
     }
 
+    /// 官方美元标价弹窗（M11）：设 pricing = official_usd（标准成本）；同步价格继续作实际扣款参考。
+    fn price_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut form) = self.price_form.take() else {
+            return;
+        };
+        let had = self
+            .db
+            .subscriptions
+            .iter()
+            .find(|s| s.id == form.sub_id)
+            .map(|s| s.pricing == "official_usd")
+            .unwrap_or(false);
+        let mut save = false;
+        let mut clear = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("costcraft_price_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(15, 20, 38, 150))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(16)
+                    .inner_margin(Margin::same(24))
+                    .shadow(modal_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(btxt("设置官方美元标价", 17.0, p.ink));
+                ui.add_space(6.0);
+                ui.label(rtxt(
+                    format!("#{} 「{}」：花费按官方美元标价 × USD 汇率折算为标准成本；同步拉到的价格继续显示为「实际扣款」（仅供参考，略有误差属渠道/地区差价）", form.sub_id, form.name),
+                    12.5,
+                    p.sub,
+                ));
+                ui.add_space(14.0);
+                if had {
+                    ui.horizontal(|ui| {
+                        ui.label(rtxt("当前：", 12.0, p.sub));
+                        let cur = self
+                            .db_ref_official(&form.sub_id)
+                            .unwrap_or_default();
+                        ui.label(btxt(format!("官方 ${}", cur), 12.0, p.accent));
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(rtxt("USD", 13.0, p.sub));
+                    ui.add_space(6.0);
+                    let width = ui.available_width() - 42.0;
+                    let resp = egui::TextEdit::singleline(&mut form.input)
+                        .hint_text("如 20.00")
+                        .desired_width(width)
+                        .font(FontId::new(13.5, FontFamily::Proportional))
+                        .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(8, 6)))
+                        .show(ui);
+                    if !form.error.is_empty() {
+                        ui.painter().rect_stroke(
+                            resp.response.rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.2, p.red),
+                            StrokeKind::Inside,
+                        );
+                    }
+                });
+                // 内置建议值提示（不自动写入）
+                if let Some(s) = self.db.subscriptions.iter().find(|s| s.id == form.sub_id) {
+                    if let Some(sug) =
+                        cost::suggested_official_price(&s.service, &s.plan, &s.name)
+                    {
+                        ui.add_space(6.0);
+                        ui.label(rtxt(
+                            format!("内置建议：${}/月（可在下方输入框修改）", sug),
+                            11.5,
+                            p.muted,
+                        ));
+                    }
+                }
+                ui.add_space(8.0);
+                if !form.error.is_empty() {
+                    ui.label(rtxt(&form.error, 12.0, p.red));
+                }
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, "保存", BtnKind::Primary, true) {
+                        save = true;
+                    }
+                    if had {
+                        ui.add_space(4.0);
+                        if button(ui, "清除（回退实际价）", BtnKind::OutlineDanger, true) {
+                            clear = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if button(ui, "取消", BtnKind::Secondary, true) {
+                        cancel = true;
+                    }
+                });
+            });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if save {
+            let mut done = false;
+            let result = if let Some(sub) = self
+                .db
+                .subscriptions
+                .iter_mut()
+                .find(|s| s.id == form.sub_id)
+            {
+                cost::set_official_price(sub, &form.input).map(|()| {
+                    (
+                        sub.name.clone(),
+                        sub.official_price.clone().unwrap_or_default(),
+                    )
+                })
+            } else {
+                Err(format!("找不到订阅 #{}", form.sub_id))
+            };
+            match result {
+                Ok((name, price)) => match model::save_db(&self.db) {
+                    Ok(_) => {
+                        self.set_toast(
+                            format!("已设 「{}」 计价基准 = 官方美元标价 ${}", name, price),
+                            true,
+                        );
+                        done = true;
+                    }
+                    Err(e) => {
+                        form.error = e;
+                    }
+                },
+                Err(e) => form.error = e,
+            }
+            if !done {
+                self.price_form = Some(form);
+            }
+        } else if clear {
+            if let Some(sub) = self
+                .db
+                .subscriptions
+                .iter_mut()
+                .find(|s| s.id == form.sub_id)
+            {
+                cost::clear_pricing_basis(sub);
+                let name = sub.name.clone();
+                match model::save_db(&self.db) {
+                    Ok(_) => self.set_toast(format!("已清 「{}」官方价（回退按同步价格计价）", name), true),
+                    Err(e) => self.set_toast(e, false),
+                }
+            }
+        } else if cancel {
+            // 直接丢弃
+        } else {
+            // 弹窗仍开着：放回状态
+            self.price_form = Some(form);
+        }
+    }
+
+    /// 官方美元标价只读辅助（弹窗内展示用）。
+    fn db_ref_official(&self, sub_id: &str) -> Option<String> {
+        self.db
+            .subscriptions
+            .iter()
+            .find(|s| s.id == sub_id)
+            .and_then(|s| s.official_price.clone())
+    }
+
     /// 右下角浮动胶囊 Toast（不占布局），约 4 秒自动消失。
     fn toast_overlay(&self, ctx: &egui::Context, p: &Palette) {
         let Some(t) = &self.toast else {
@@ -2849,37 +3168,6 @@ fn section_title(ui: &mut Ui, p: &Palette, title: &str) {
     ui.label(btxt(title, 15.0, p.ink));
 }
 
-/// 自绘表格行：等宽列 + 左/右对齐；`bold` 标记粗体列，`right` 标记右对齐列（金额右对齐便于小数点对齐）。
-fn table_row(
-    ui: &mut Ui,
-    p: &Palette,
-    cells: &[String],
-    widths: &[f32],
-    bold: &[bool],
-    right: &[bool],
-    base_col: Color32,
-) {
-    let painter = ui.painter().clone();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        for (i, c) in cells.iter().enumerate() {
-            let w = widths.get(i).copied().unwrap_or(80.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-            let is_bold = bold.get(i).copied().unwrap_or(false);
-            let font = if is_bold { f_bold(12.5) } else { f_reg(12.5) };
-            let col = if is_bold { p.ink } else { base_col };
-            // 注意：`painter.text` 的 pos 是「文字自身的锚点」，左对齐要用 rect.left_center()，
-            // 右对齐要用 rect.right_center()（用 rect.center() 会整体偏移半个单元格）
-            let (pos, align) = if right.get(i).copied().unwrap_or(false) {
-                (rect.right_center(), Align2::RIGHT_CENTER)
-            } else {
-                (rect.left_center(), Align2::LEFT_CENTER)
-            };
-            painter.text(pos, align, c.clone(), font, col);
-        }
-    });
-}
-
 /// 按像素宽度粗略截断文本（超出加 `…`），用于表格列。
 fn clip_text(s: &str, max_w: f32, font_size: f32) -> String {
     let mut out = String::new();
@@ -2898,24 +3186,6 @@ fn clip_text(s: &str, max_w: f32, font_size: f32) -> String {
         w += cw;
     }
     out
-}
-
-/// 说明文案短标签（表格里塞不下整句时用）。
-fn short_note(note: &str) -> String {
-    for (k, v) in [
-        ("缺汇率", "缺汇率"),
-        ("缺币种", "缺币种"),
-        ("缺价格", "缺价格"),
-        ("一次性", "一次性"),
-        ("按需充值", "按需充值"),
-        ("未设置周期", "无周期"),
-        ("无起始日", "无起始日"),
-    ] {
-        if note.starts_with(k) {
-            return v.to_string();
-        }
-    }
-    note.chars().take(6).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3011,6 +3281,7 @@ impl eframe::App for GuiApp {
         self.confirm_modal(&ctx, &p);
         self.rate_modal(&ctx, &p);
         self.apikey_modal(&ctx, &p);
+        self.price_modal(&ctx, &p);
     }
 }
 

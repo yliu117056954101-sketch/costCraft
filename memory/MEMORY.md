@@ -296,3 +296,20 @@
 - **验证**：`cargo test` 64/64（+1 合并单测）；debug 零告警；mock e2e（`data/private/sync-m10`，mock 200 → mock 命中 1 次、余额 110.00/赠金 10.00/充值 100.00 入库、累计消费 500.00 保留、「未变」幂等；mock 401 → 回退网页流程执行、记录不被破坏）；release（deliverables v0.10.0，7,847,424 B，sha256 `cdb9f8d1…`，FileVersion 0.10.0.0）：`help` 输出 v0.10.0、`key set/list` 往返、`sync --if-due` 未到期跳过 rc=0、release mock e2e 同样全绿（未变 4 + 明细 + 累计消费保留）；旧 0.9.1 备份 `backup/costCraft-v0.9.1.exe`。
 - **README**：新增「四·补3、M10 让同步更省事」章节、CLI 用法块 `key` 子命令与 `sync --show`、`COSTCRAFT_GUI_PREVIEW` 增 `apikey`、余额卡描述加 `Key` 按钮、里程碑补 M9（发布 GitHub）与 M10 两行。
 - **遗留**：GUI 截图（`shot_apikey.png` / 余额卡 `Key ✓` / 960 与 820 宽）本单被工具沙箱拦截（PrintWindow 抓屏脚本执行被安全策略拒绝），未出图，留待手动补（脚本复用 `data/private/gui-m5b/_shot.py`，合成数据已备好 `data/private/gui-m10`）；GetForegroundWindow 前后对比未实测（代码路径只 `set_outer_position` 不抢焦点）；其余三家暂无官方 API，仍靠 WebView 登录态。
+
+## 2026-12-29 M11 计价基准——官方美元标价（v0.11.0）
+
+- **需求**：老大口径（2026-12-29）——ChatGPT Plus（$20/月）、Google AI Pro（$19.99/月）按官方公开美元标价折算人民币作「标准成本」；实际扣款（如 PHP 渠道价）只作参考展示，稍有误差没关系。
+- **实现**：
+  - `src/model.rs`：`Subscription` 增 `pricing: String`（`""`/`"sync"` 默认按同步价；`"official_usd"` 官方价）与 `official_price: Option<String>`（均 `#[serde(default)]`，老数据兼容；含新增单测）；
+  - `src/cost.rs`：`pricing_basis(sub) -> (金额, 币种, 是否官方价)` 纯函数（官方价合法 → `(official_price, "USD", true)`；缺失/非法 → 回退原价格字段）；`monthly_cny` / `spent_detail` / `analyze` / `monthly_breakdown` / `monthly_series` 全部走计价基准；`ItemCost` 增 `official_priced` / `official_price_raw` / `basis_currency`；`Totals` 增 `official_priced_count`；按币种汇总与缺汇率提示按**计价币种**（官方价条目归 USD）；`set_official_price` / `clear_pricing_basis` / `pricing_label` 纯逻辑 + `suggested_official_price` 内置建议表（ChatGPT Plus→20.00、Google AI Pro→19.99，仅 GUI/CLI 预填不自动写入）；
+  - `src/sync.rs`：`apply_parsed` 不改写 `pricing`/`official_price`（同步新建记录默认空）——新增单测锁定（实际扣款更新、计价基准不动）；
+  - `src/main.rs`：`price set|clear|list` 子命令（set 校验数字、余额型拒绝）、`cost` 报表加「计价」「实际扣款」两列 + 官方价条目汇总说明行、help 更新（补 M10 漏改的 `sync --show` 文案）；
+  - `src/gui.rs`：花费明细行改自绘（计价列官方价主色粗体/官方价未设置琥珀/实际；实际扣款列 muted）+ 行尾「官方价 ✓」按钮 → `price_modal`（预填建议值、清除回退）；编辑订阅弹窗加「计价基准」分段 + USD 输入（`FormState.pricing_idx/official_price`）；`COSTCRAFT_GUI_PREVIEW` 增 `price`；删掉不再使用的 `table_row`/`short_note`。
+- **修过的坑**：
+  - `pricing_basis` 第一版用了 `BASE_CURRENCY`（= **CNY** 基准币种）当计价币种 → 官方价按 1:1 折算成 ¥20 而非 $20×7.1；单测当场抓住（`pricing_basis_resolution` 断言 USD 失败）——官方美元标价的计价币种必须是字面 `"USD"`；
+  - `set_official_price` 对 `"-5"`：`parse_price_cents` 会剥离负号（与价格字段「允许货币符号」口径一致）→ `-5` 合法等于 5 美元，测试按既有语义调整断言；
+  - 月度趋势测试期望值手算错（起始日 12-05 → 2026-11 桶为 0）。
+- **验证**：`cargo test` 74/74（+10：计价解析 4 态、官方价 USD 折算与 PHP 忽略、缺官方价回退标注、缺 USD 汇率排除、趋势按官方价、set/clear 往返、label、建议表、sync 合并保留、model 老数据默认）；debug 零告警；e2e `data/private/cost-m11`（USD 官方价 ×2 + CNY 年付 + 余额型，rates 只留 USD）：`price set` → `cost` 总月均 ¥383.93（手算 142.00+141.93+100.00 一致）、年化 ¥4,607.16、累计 ¥1,561.23（Google 11 期 ×141.93）、按币种 USD 组原价合计 39.99、缺汇率/缺价格提示消失、PHP 只在「实际扣款」列展示；`price clear` → 回退缺汇率 PHP 提示；趋势 2026-12=¥283.93（官方价双条 + Google）；release（`deliverables` v0.11.0，7,881,728 B，sha256 `769495a6…`，FileVersion 0.11.0.0，PE Subsystem=2）：`help` v0.11.0、release `cost` 与 debug 一致、`sync --if-due` 未到期跳过 rc=0；旧 0.10.0 被老大运行中窗口占用 → Move 到 `backup/costCraft-v0.10.0.exe` 后部署新 exe（未杀进程）。
+- **GUI 截图**：本单按要求再试一次（`data/private/gui-m11/_shot.py` 复用 m5b 脚本 + 合成数据已备好），仍被工具沙箱拦截（python 缺 pywin32 + 安全策略拒绝，不可重试）——`COSTCRAFT_GUI_PREVIEW=cost|price` 渲染逻辑经代码走查 + 预览开关机制沿用既有截图验收模式；**待老大目验**（花费视图计价列/官方价按钮/弹窗、订阅/花费两态、960 与 820 宽）。
+- **遗留**：官方标价调价后需手动 `price set` 更新；官方价与实际扣款差值纯展示不统计。

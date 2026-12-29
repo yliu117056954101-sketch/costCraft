@@ -132,6 +132,7 @@ fn main() {
         "cost" => cmd_cost(&args[1..]),
         "rate" => cmd_rate(&args[1..]),
         "key" => cmd_key(&args[1..]),
+        "price" => cmd_price(&args[1..]),
         "help" | "-h" | "--help" => {
             print_help();
             0
@@ -160,12 +161,13 @@ fn print_help() {
   costCraft show <id>           查看单条记录（含续费历史）
   costCraft remove <id>         删除记录
   costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-  costCraft sync [--if-due] [--auto]
-                                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
-                                WorkBuddy 套餐与积分页、DeepSeek 用量页（余额型）
-                                （已登录会自动读取并关闭；首次需在窗口里登录一次）
+  costCraft sync [--if-due] [--auto] [--show]
+                                同步账号：窗口默认屏幕外静默读取（需要登录时移回屏幕内）；
+                                DeepSeek 余额优先走官方 API 直连（配置了 API Key 时不开网页），
+                                未配置/Key 无效自动回退网页读取
                                 --if-due / --auto：距上次成功同步不足 24 小时则直接打印
                                 「未到同步时间（上次 …），跳过」并返回 0（供任务计划程序/开机脚本调用）
+                                --show：强制同步窗口显示在屏幕内（调试用）
   costCraft cost [--by-month] [--trend N] [--forecast M]
                                  花费报表：多币种统一折算成人民币（CNY）
                                  总月均 / 总年化 / 累计已花费（保守口径）/ 按币种 / 按服务占比 / 逐条明细
@@ -180,6 +182,10 @@ fn print_help() {
   costCraft rate set <CUR> <定点值> [--as-of YYYY-MM-DD] [--source manual]
                                 设置某币种兑人民币汇率（定点字符串，4 位小数，如 7.1000）
   costCraft rate rm <CUR>         删除某币种汇率
+  costCraft price set <id> <usd>  设官方美元标价（如 price set 1 20.00；计价基准=官方 USD，
+                                同步拉到的价格继续作「实际扣款」参考展示）
+  costCraft price clear <id>      回退按同步价格计价
+  costCraft price list            列出所有记录的计价基准（官方价 / 实际价）
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
 汇率: %APPDATA%\costCraft\rates.json（手动维护；CNY 为基准币种，汇率恒为 1:1）
@@ -520,6 +526,8 @@ fn cmd_add(args: &[String]) -> i32 {
         plan,
         price,
         currency,
+        pricing: String::new(),
+        official_price: None,
         cycle,
         start,
         expire: expire.clone(),
@@ -963,6 +971,146 @@ fn cmd_key(args: &[String]) -> i32 {
     }
 }
 
+/// `costCraft price <set|clear|list>`：计价基准管理（M11，官方美元标价 = 标准成本；实际扣款仅参考）。
+fn cmd_price(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft price <set|clear|list> [id] [usd金额]");
+        eprintln!("  price set 1 20.00    设 #1 官方美元标价 $20.00（计价基准=官方 USD）");
+        eprintln!("  price clear 1        #1 回退按同步价格计价");
+        eprintln!("  price list           列出所有记录的计价基准（官方价 / 实际价）");
+        return 2;
+    }
+    let action = args[0].as_str();
+    match action {
+        "set" => {
+            if args.len() < 3 {
+                eprintln!("用法: costCraft price set <id> <usd金额>（如 20.00）");
+                return 2;
+            }
+            let (id, usd) = (&args[1], &args[2]);
+            let mut db = match model::load_db() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            let Some(sub) = db.subscriptions.iter_mut().find(|s| s.id == *id) else {
+                eprintln!("找不到订阅 #{}", id);
+                return 2;
+            };
+            if sub.is_balance() {
+                eprintln!("#{} 「{}」为余额型记录（不计月均/年化/累计），无需设置官方价", id, sub.name);
+                return 2;
+            }
+            if let Err(e) = cost::set_official_price(sub, usd) {
+                eprintln!("{}", e);
+                return 2;
+            }
+            let name = sub.name.clone();
+            let actual = match (&sub.price, sub.currency.trim()) {
+                (Some(p), c) if !p.trim().is_empty() && !c.is_empty() => {
+                    format!("（实际扣款 {} {}，仅参考）", p, c)
+                }
+                (Some(p), _) if !p.trim().is_empty() => format!("（实际扣款 {}，仅参考）", p),
+                _ => String::new(),
+            };
+            match model::save_db(&db) {
+                Ok(_) => println!(
+                    "已设 #{} 「{}」计价基准 = 官方美元标价 ${}/计价周期{}",
+                    id,
+                    name,
+                    usd.trim(),
+                    actual
+                ),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            }
+            0
+        }
+        "clear" => {
+            if args.len() < 2 {
+                eprintln!("用法: costCraft price clear <id>");
+                return 2;
+            }
+            let id = &args[1];
+            let mut db = match model::load_db() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            let Some(sub) = db.subscriptions.iter_mut().find(|s| s.id == *id) else {
+                eprintln!("找不到订阅 #{}", id);
+                return 2;
+            };
+            cost::clear_pricing_basis(sub);
+            let name = sub.name.clone();
+            match model::save_db(&db) {
+                Ok(_) => println!("已清 #{} 「{}」官方价（回退按同步价格计价）", id, name),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            }
+            0
+        }
+        "list" => {
+            let db = match model::load_db() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            println!("计价基准（官方美元标价 = 标准成本；实际扣款仅供参考，略有误差属渠道/地区差价）：");
+            let mut n = 0usize;
+            for s in &db.subscriptions {
+                if s.is_balance() {
+                    println!("  #{} {}    [余额型 · 不计月均]", s.id, s.name);
+                    continue;
+                }
+                let actual = match (&s.price, s.currency.trim()) {
+                    (Some(p), c) if !p.trim().is_empty() && !c.is_empty() => {
+                        format!("{} {}", p, c)
+                    }
+                    (Some(p), _) if !p.trim().is_empty() => p.clone(),
+                    _ => "-".to_string(),
+                };
+                let cycle = s
+                    .cycle
+                    .map(|c| match c {
+                        model::Cycle::Monthly => "月",
+                        model::Cycle::Quarterly => "季",
+                        model::Cycle::Yearly => "年",
+                        model::Cycle::Once => "一次性",
+                    })
+                    .unwrap_or("-");
+                println!(
+                    "  #{} {}    计价基准: {}    实际扣款: {}    周期: {}",
+                    s.id,
+                    s.name,
+                    cost::pricing_label(s),
+                    actual,
+                    cycle
+                );
+                n += 1;
+            }
+            if n == 0 {
+                println!("  （没有订阅型记录）");
+            }
+            0
+        }
+        _ => {
+            eprintln!("未知操作: {}（支持 set / clear / list）", action);
+            2
+        }
+    }
+}
+
 fn cmd_export(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("用法: costCraft export <文件路径>");
@@ -1129,6 +1277,13 @@ fn cmd_cost(args: &[String]) -> i32 {
     println!(
         "（累计口径：已完成整周期数 × 原价 × 汇率；当前未走完的周期不计；不含一次性与余额型）"
     );
+    // M11：计价基准说明（有官方美元标价条目时）
+    if totals.official_priced_count > 0 {
+        println!(
+            "（计价基准：官方美元标价（{} 条）；实际扣款仅供参考，略有误差属渠道/地区差价）",
+            totals.official_priced_count
+        );
+    }
 
     // 按币种明细
     println!("\n按币种明细：");
@@ -1209,16 +1364,27 @@ fn cmd_cost(args: &[String]) -> i32 {
     if totals.items.is_empty() {
         println!("  （没有订阅型记录）");
     } else {
-        let head = ["名称", "原价", "币种", "汇率", "折合月均", "折合年化", "累计已花费"];
-        let mut w = [8usize, 10, 6, 8, 11, 12, 12];
-        let rows: Vec<[String; 7]> = totals
+        let head = ["名称", "计价", "实际扣款", "币种", "汇率", "折合月均", "折合年化", "累计已花费"];
+        let mut w = [8usize, 12, 10, 6, 8, 11, 12, 12];
+        let rows: Vec<[String; 8]> = totals
             .items
             .iter()
             .map(|it| {
-                let price = if it.price_raw.trim().is_empty() {
-                    "-".to_string()
+                // M11：计价列——官方 $20.00 / 实际
+                let basis = if it.official_priced {
+                    format!("官方 ${}", it.official_price_raw.clone().unwrap_or_default())
+                } else if it.note.contains("官方价未设置") {
+                    "官方价未设置".to_string()
                 } else {
+                    "实际".to_string()
+                };
+                // 实际扣款列 = 记录自身价格 + 币种（官方计价时为同步价，仅参考）
+                let actual = if it.price_raw.trim().is_empty() {
+                    "-".to_string()
+                } else if it.currency.is_empty() {
                     it.price_raw.trim().to_string()
+                } else {
+                    format!("{} {}", it.price_raw.trim(), it.currency)
                 };
                 let cur = if it.currency.is_empty() {
                     "-".to_string()
@@ -1239,7 +1405,8 @@ fn cmd_cost(args: &[String]) -> i32 {
                     .unwrap_or_else(|| "—".to_string());
                 [
                     disp_trunc(&it.name, 24),
-                    price,
+                    basis,
+                    actual,
                     cur,
                     rate_text_of(it),
                     m,
@@ -1249,33 +1416,37 @@ fn cmd_cost(args: &[String]) -> i32 {
             })
             .collect();
         for r in &rows {
-            for i in 0..7 {
+            for i in 0..8 {
                 w[i] = w[i].max(disp_width(&r[i]));
             }
         }
         println!(
-            "  {} {} {} {} {} {} {}",
+            "  {} {} {} {} {} {} {} {}",
             pad(head[0], w[0]),
             pad(head[1], w[1]),
             pad(head[2], w[2]),
             pad(head[3], w[3]),
             pad(head[4], w[4]),
             pad(head[5], w[5]),
-            head[6]
+            pad(head[6], w[6]),
+            head[7]
         );
         for (idx, r) in rows.iter().enumerate() {
             println!(
-                "  {} {} {} {} {} {} {}",
+                "  {} {} {} {} {} {} {} {}",
                 pad(&r[0], w[0]),
                 pad(&r[1], w[1]),
                 pad(&r[2], w[2]),
                 pad(&r[3], w[3]),
                 pad(&r[4], w[4]),
                 pad(&r[5], w[5]),
-                r[6]
+                pad(&r[6], w[6]),
+                r[7]
             );
             let note = &totals.items[idx].note;
             if !note.is_empty() && !totals.items[idx].counted {
+                println!("  {}{}", " ".repeat(w[0] + 2), note);
+            } else if !note.is_empty() {
                 println!("  {}{}", " ".repeat(w[0] + 2), note);
             }
         }
