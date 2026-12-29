@@ -115,28 +115,128 @@ impl Default for Db {
     }
 }
 
-/// 数据目录：`COSTCRAFT_DATA_DIR` 覆盖 → `%APPDATA%\costCraft` → `%USERPROFILE%\AppData\Roaming\costCraft`。
-pub fn data_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("COSTCRAFT_DATA_DIR") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    if let Ok(d) = std::env::var("APPDATA") {
-        if !d.trim().is_empty() {
-            return PathBuf::from(d).join("costCraft");
-        }
-    }
-    if let Ok(up) = std::env::var("USERPROFILE") {
-        if !up.trim().is_empty() {
-            return PathBuf::from(up).join("AppData").join("Roaming").join("costCraft");
-        }
-    }
-    PathBuf::from("costCraft-data")
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
-pub fn db_path() -> PathBuf {
-    data_dir().join("subscriptions.json")
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+/// 纯函数：数据目录候选（不读环境变量，便于单测）。
+/// - `override_dir`（`COSTCRAFT_DATA_DIR`）设了 → 只有它（测试/覆盖行为不变）；
+/// - 否则 → `[%APPDATA%\costCraft, %LOCALAPPDATA%\costCraft, <exe目录>\costCraft-data]`（按序去重）。
+fn data_dir_candidates_with(
+    override_dir: Option<&str>,
+    appdata: Option<&str>,
+    localappdata: Option<&str>,
+    userprofile: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    if let Some(d) = override_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        return vec![PathBuf::from(d)];
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(a) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from(a).join("costCraft"));
+    } else if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from(up).join("AppData").join("Roaming").join("costCraft"));
+    }
+    if let Some(l) = localappdata.map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from(l).join("costCraft"));
+    } else if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from(up).join("AppData").join("Local").join("costCraft"));
+    }
+    if let Some(ed) = exe_dir {
+        push(ed.join("costCraft-data"));
+    }
+    if out.is_empty() {
+        out.push(PathBuf::from("costCraft-data"));
+    }
+    out
+}
+
+/// 纯函数：WebView2 登录态/配置目录候选（`sync.rs` 与 `webprobe.rs` 共用，不读环境变量，便于单测）。
+/// - `override_dir`（`COSTCRAFT_DATA_DIR`）设了 → 只有 `<data_dir>/web`（测试/覆盖行为不变）；
+/// - 否则 → `[%LOCALAPPDATA%\costCraft\web, <exe目录>\costCraft-data\web]`。
+///   WebView2 用户数据目录放 Roaming 不可靠（实测 `%APPDATA%\Roaming\costCraft\web` 报
+///   0x800700AA「请求的资源在使用中」），故本地缓存放 LocalAppData，第一候选失败就退到 exe 旁。
+fn web_profile_candidates_with(
+    override_dir: Option<&str>,
+    localappdata: Option<&str>,
+    userprofile: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    if let Some(d) = override_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        return vec![PathBuf::from(d).join("web")];
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(l) = localappdata.map(str::trim).filter(|s| !s.is_empty()) {
+        push(PathBuf::from(l).join("costCraft").join("web"));
+    } else if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        push(
+            PathBuf::from(up)
+                .join("AppData")
+                .join("Local")
+                .join("costCraft")
+                .join("web"),
+        );
+    }
+    if let Some(ed) = exe_dir {
+        push(ed.join("costCraft-data").join("web"));
+    }
+    if out.is_empty() {
+        out.push(PathBuf::from("costCraft-data").join("web"));
+    }
+    out
+}
+
+/// 数据目录候选（Windows 三级回退）：`COSTCRAFT_DATA_DIR` 覆盖（单目录）→
+/// `%APPDATA%\costCraft` → `%LOCALAPPDATA%\costCraft` → `<exe目录>\costCraft-data`。
+pub fn data_dir_candidates() -> Vec<PathBuf> {
+    data_dir_candidates_with(
+        env_non_empty("COSTCRAFT_DATA_DIR").as_deref(),
+        env_non_empty("APPDATA").as_deref(),
+        env_non_empty("LOCALAPPDATA").as_deref(),
+        env_non_empty("USERPROFILE").as_deref(),
+        exe_dir().as_deref(),
+    )
+}
+
+/// WebView2 登录态目录候选：`COSTCRAFT_DATA_DIR` 覆盖时只有 `<data_dir>/web`；
+/// 否则 `[%LOCALAPPDATA%\costCraft\web, <exe目录>\costCraft-data\web]`。
+pub fn web_profile_candidates() -> Vec<PathBuf> {
+    web_profile_candidates_with(
+        env_non_empty("COSTCRAFT_DATA_DIR").as_deref(),
+        env_non_empty("LOCALAPPDATA").as_deref(),
+        env_non_empty("USERPROFILE").as_deref(),
+        exe_dir().as_deref(),
+    )
+}
+
+/// 数据目录（首选候选：`COSTCRAFT_DATA_DIR` 覆盖 → `%APPDATA%\costCraft`）；用于日志/默认展示。
+/// 实际读以 `load_db` 选中的、写以 `save_db` 返回的路径为准，故暂未在流程内直接调用。
+#[allow(dead_code)]
+pub fn data_dir() -> PathBuf {
+    data_dir_candidates()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("costCraft-data"))
 }
 
 /// 今天的本地日期（可用 `COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖，便于测试）。
@@ -198,11 +298,29 @@ fn local_today_windows() -> Option<String> {
     }
 }
 
-pub fn load_db() -> Result<Db, String> {
-    let p = db_path();
-    if !p.is_file() {
-        return Ok(Db::default());
+/// 从候选目录里读库：找已存在的 `subscriptions.json`，**取 mtime 最新**的一份（同 mtime 取靠前候选）；
+/// 都不存在 → 空库。
+fn load_db_from(candidates: &[PathBuf]) -> Result<Db, String> {
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    for dir in candidates {
+        let p = dir.join("subscriptions.json");
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let newer = match &best {
+            Some((_, t)) => mtime > *t,
+            None => true,
+        };
+        if newer {
+            best = Some((p, mtime));
+        }
     }
+    let Some((p, _)) = best else {
+        return Ok(Db::default());
+    };
     let text = std::fs::read_to_string(&p).map_err(|e| format!("读取 {} 失败: {}", p.display(), e))?;
     if text.trim().is_empty() {
         return Ok(Db::default());
@@ -210,16 +328,240 @@ pub fn load_db() -> Result<Db, String> {
     serde_json::from_str::<Db>(&text).map_err(|e| format!("解析 {} 失败: {}", p.display(), e))
 }
 
-pub fn save_db(db: &Db) -> Result<(), String> {
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败 {}: {}", dir.display(), e))?;
-    let p = db_path();
+/// 读取订阅库（候选目录里 mtime 最新的 `subscriptions.json`；都不存在 → 空库）。
+pub fn load_db() -> Result<Db, String> {
+    load_db_from(&data_dir_candidates())
+}
+
+/// 按候选顺序写库（create_dir_all → 写 tmp → rename 原子替换），第一个成功的返回**实际写入路径**；
+/// 全失败返回最后一次错误。
+fn save_db_to(db: &Db, candidates: &[PathBuf]) -> Result<PathBuf, String> {
     let text = serde_json::to_string_pretty(db).map_err(|e| format!("序列化失败: {}", e))?;
-    // 原子写：先写临时文件再替换，避免中途断电写坏台账
-    let tmp = dir.join("subscriptions.json.tmp");
-    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写入 {} 失败: {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, &p).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("替换 {} 失败: {}", p.display(), e)
-    })
+    let mut last_err: Option<String> = None;
+    for dir in candidates {
+        let p = dir.join("subscriptions.json");
+        let attempt = (|| -> Result<PathBuf, String> {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("创建数据目录失败 {}: {}", dir.display(), e))?;
+            // 原子写：先写临时文件再替换，避免中途断电写坏台账
+            let tmp = dir.join("subscriptions.json.tmp");
+            std::fs::write(&tmp, text.as_bytes())
+                .map_err(|e| format!("写入 {} 失败: {}", tmp.display(), e))?;
+            std::fs::rename(&tmp, &p).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("替换 {} 失败: {}", p.display(), e)
+            })?;
+            Ok(p.clone())
+        })();
+        match attempt {
+            Ok(p) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| format!("没有可写的数据目录（候选 {} 个）", candidates.len())))
+}
+
+/// 写订阅库：按数据目录候选顺序尝试（`COSTCRAFT_DATA_DIR` 覆盖时为单目录），返回实际写入路径。
+pub fn save_db(db: &Db) -> Result<PathBuf, String> {
+    save_db_to(db, &data_dir_candidates())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn tmp_base(tag: &str) -> PathBuf {
+        // 放项目 target/ 下（gitignored 且可写；工具会话里系统 %TEMP% 常不可写）
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn sample_sub(name: &str, source: &str) -> Subscription {
+        Subscription {
+            id: "1".into(),
+            name: name.into(),
+            service: "OpenAI".into(),
+            source: source.into(),
+            plan: "Plus".into(),
+            price: Some("20.00".into()),
+            currency: "USD".into(),
+            cycle: Some(Cycle::Monthly),
+            start: String::new(),
+            expire: "2027-01-05".into(),
+            anchor_day: Some(5),
+            auto_renew: true,
+            note: String::new(),
+            created_at: "2026-12-29".into(),
+            updated_at: "2026-12-29".into(),
+            history: Vec::new(),
+        }
+    }
+
+    fn set_mtime(p: &std::path::Path, t: SystemTime) {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t)).unwrap();
+    }
+
+    #[test]
+    fn candidates_env_override_and_default_order() {
+        // 数据目录：env 覆盖 → 单候选
+        let c = data_dir_candidates_with(
+            Some(r"D:\tmp\cc"),
+            Some(r"C:\Users\demo\AppData\Roaming"),
+            Some(r"C:\Users\demo\AppData\Local"),
+            Some(r"C:\Users\demo"),
+            Some(std::path::Path::new(r"F:\app")),
+        );
+        assert_eq!(c, vec![PathBuf::from(r"D:\tmp\cc")]);
+
+        // 数据目录：默认顺序 = Roaming → Local → exe 旁
+        let c = data_dir_candidates_with(
+            None,
+            Some(r"C:\Users\demo\AppData\Roaming"),
+            Some(r"C:\Users\demo\AppData\Local"),
+            Some(r"C:\Users\demo"),
+            Some(std::path::Path::new(r"F:\app")),
+        );
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from(r"C:\Users\demo\AppData\Roaming\costCraft"),
+                PathBuf::from(r"C:\Users\demo\AppData\Local\costCraft"),
+                PathBuf::from(r"F:\app\costCraft-data"),
+            ]
+        );
+
+        // 空白 env 覆盖等同未设
+        let c = data_dir_candidates_with(
+            Some("   "),
+            Some(r"C:\Users\demo\AppData\Roaming"),
+            Some(r"C:\Users\demo\AppData\Local"),
+            None,
+            Some(std::path::Path::new(r"F:\app")),
+        );
+        assert_eq!(c[0], PathBuf::from(r"C:\Users\demo\AppData\Roaming\costCraft"));
+
+        // WebView profile：env 覆盖 → 只有 <data_dir>/web
+        let w = web_profile_candidates_with(
+            Some(r"D:\tmp\cc"),
+            Some(r"C:\Users\demo\AppData\Local"),
+            Some(r"C:\Users\demo"),
+            Some(std::path::Path::new(r"F:\app")),
+        );
+        assert_eq!(w, vec![PathBuf::from(r"D:\tmp\cc\web")]);
+
+        // WebView profile：默认顺序 = LocalAppData → exe 旁；不含 Roaming
+        let w = web_profile_candidates_with(
+            None,
+            Some(r"C:\Users\demo\AppData\Local"),
+            Some(r"C:\Users\demo"),
+            Some(std::path::Path::new(r"F:\app")),
+        );
+        assert_eq!(
+            w,
+            vec![
+                PathBuf::from(r"C:\Users\demo\AppData\Local\costCraft\web"),
+                PathBuf::from(r"F:\app\costCraft-data\web"),
+            ]
+        );
+        assert!(!w.iter().any(|p| p.to_string_lossy().contains("Roaming")));
+    }
+
+    #[test]
+    fn save_db_falls_back_to_next_candidate_when_first_blocked() {
+        let base = tmp_base("save");
+        // 第一候选：用同名「文件」堵住目录创建 → create_dir_all 失败
+        let blocked = base.join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let c1 = blocked.join("costCraft");
+        let c2 = base.join("second").join("costCraft");
+
+        let db = Db {
+            version: 1,
+            subscriptions: vec![sample_sub("ChatGPT Plus", "chatgpt")],
+        };
+        let got = save_db_to(&db, &[c1.clone(), c2.clone()]).unwrap();
+        assert_eq!(got, c2.join("subscriptions.json"));
+        assert!(got.is_file());
+        assert!(!c1.join("subscriptions.json").exists());
+
+        // 写成功后又回读：应读 mtime 最新的那份（即 c2）
+        let loaded = load_db_from(&[c1.clone(), c2.clone()]).unwrap();
+        assert_eq!(loaded.subscriptions.len(), 1);
+        assert_eq!(loaded.subscriptions[0].name, "ChatGPT Plus");
+
+        // 全部候选都不可写 → Err（带路径与原因）
+        let err = save_db_to(&db, &[blocked.join("a"), blocked.join("b")]).unwrap_err();
+        assert!(err.contains("创建数据目录失败"), "unexpected err: {}", err);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_db_picks_latest_mtime_and_reads_old_data() {
+        let base = tmp_base("load");
+        let c1 = base.join("a");
+        let c2 = base.join("b");
+        std::fs::create_dir_all(&c1).unwrap();
+        std::fs::create_dir_all(&c2).unwrap();
+        let p1 = c1.join("subscriptions.json");
+        let p2 = c2.join("subscriptions.json");
+
+        let db1 = Db {
+            version: 1,
+            subscriptions: vec![sample_sub("c1 的记录", "")],
+        };
+        let db2 = Db {
+            version: 1,
+            subscriptions: vec![sample_sub("c2 的记录", "chatgpt")],
+        };
+        std::fs::write(&p1, serde_json::to_string_pretty(&db1).unwrap()).unwrap();
+        std::fs::write(&p2, serde_json::to_string_pretty(&db2).unwrap()).unwrap();
+
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(120);
+
+        // c1 旧、c2 新 → 取 c2
+        set_mtime(&p1, old);
+        set_mtime(&p2, now - Duration::from_secs(60));
+        let loaded = load_db_from(&[c1.clone(), c2.clone()]).unwrap();
+        assert_eq!(loaded.subscriptions[0].name, "c2 的记录");
+
+        // c1 新、c2 旧 → 取 c1
+        set_mtime(&p1, now);
+        set_mtime(&p2, old);
+        let loaded = load_db_from(&[c1.clone(), c2.clone()]).unwrap();
+        assert_eq!(loaded.subscriptions[0].name, "c1 的记录");
+
+        // 同 mtime → 取靠前候选 c1
+        let same = now - Duration::from_secs(300);
+        set_mtime(&p1, same);
+        set_mtime(&p2, same);
+        let loaded = load_db_from(&[c1.clone(), c2.clone()]).unwrap();
+        assert_eq!(loaded.subscriptions[0].name, "c1 的记录");
+
+        // 候选都没有文件 → 空库
+        let empty = load_db_from(&[base.join("x"), base.join("y")]).unwrap();
+        assert!(empty.subscriptions.is_empty());
+
+        // 无 source 字段的老数据（mtime 更新）仍能正常读取，source 为空
+        std::fs::write(
+            &p2,
+            r#"{"version":1,"subscriptions":[{"id":"1","name":"老数据","expire":"2027-01-01"}]}"#,
+        )
+        .unwrap();
+        set_mtime(&p2, now + Duration::from_secs(10));
+        let loaded = load_db_from(&[c1.clone(), c2.clone()]).unwrap();
+        assert_eq!(loaded.subscriptions.len(), 1);
+        assert_eq!(loaded.subscriptions[0].name, "老数据");
+        assert_eq!(loaded.subscriptions[0].source, "");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

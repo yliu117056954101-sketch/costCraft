@@ -80,3 +80,27 @@
   - 黑框验证：用 `CreateProcessW`（不继承句柄、不设 STARTF_USESTDHANDLES，模拟资源管理器双击）+ `COSTCRAFT_DATA_DIR=...web-probe` 启动 release GUI，枚举该进程可见顶层窗口：`class='Window Class' title='costCraft · 订阅到期监测'`（+ winit 内部空标题辅助窗 `Winit Thread Event Target`），启动前后新增的 `ConsoleWindowClass` 窗口为 0；发 `WM_CLOSE` 后退出码 0。说明：本工具会话无交互控制台站（旧 0.3.0 在同会话里由脚本起也不产生可见 ConsoleWindowClass 窗口），故「黑框消失」以 PE Subsystem=2（GUI 子系统，Windows 对 GUI 进程不分配控制台）+ 新 exe 无任何控制台窗口为证据；老大桌面双击实感待其确认。
 - **产物**：`src/main.rs`、`src/gui.rs`、`Cargo.toml`/`Cargo.lock`、`.gitignore`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.3.1，gitignored）、`backup/costCraft-v0.3.0.exe`（gitignored）。
 - **遗留/未验证**：`AttachConsole` 分支在「交互式 cmd 直接运行 release CLI」场景未能在工具会话内实测（会话无真实控制台窗口）；管道/文件重定向与 PowerShell 直调已验证仍能正常输出；老大若从 cmd/PowerShell 直接跑 CLI，因 GUI 子系统不阻塞 shell，提示符会先返回（可 `start /wait` 或接管道/重定向）。
+
+
+## 2026-12-29 M3.2 WebView2 配置改 LocalAppData + 数据目录三级回退（v0.3.2）
+
+- **反馈**：老大点桌面端「同步账号」报错：`同步失败：创建 WebView 失败: WebView2 error: WindowsError(... 0x800700AA ... "请求的资源在使用中。"）（本地数据未改动）`。
+- **已排查结论（上一轮）**：profile 本身没问题——把 `data\private\web-probe\web` 复制到 F 盘其它目录后 `COSTCRAFT_DATA_DIR=<副本> sync` 均正常（rc=0、「未变 2」）；只有放 `%APPDATA%\Roaming\costCraft\web` 必现 0x800700AA（工具沙箱与老大 GUI 各复现一次，无残留 msedgewebview2 占用，ACL/属主正常）。结论：WebView2 用户数据目录放 Roaming 不可靠（微软也推荐 LocalAppData），且受限上下文可能写不了 Roaming → 换默认位置 + 失败自动回退。
+- **实现**：
+  - `src/model.rs`：
+    - 纯函数候选 `data_dir_candidates_with(override, appdata, localappdata, userprofile, exe_dir)`：`COSTCRAFT_DATA_DIR` 设了 → 单候选；否则 `[%APPDATA%\costCraft, %LOCALAPPDATA%\costCraft, <exe目录>\costCraft-data]`。公有 `data_dir_candidates()` 读环境变量调用之；`data_dir()` 保留（首选候选，`#[allow(dead_code)]`）；删去 `db_path()`（不再被流程使用）。
+    - 纯函数候选 `web_profile_candidates_with(override, localappdata, userprofile, exe_dir)`：`COSTCRAFT_DATA_DIR` 设了 → `[<data_dir>/web]`；否则 `[%LOCALAPPDATA%\costCraft\web, <exe目录>\costCraft-data\web]`（不含 Roaming）。公有 `web_profile_candidates()`。
+    - `load_db_from(candidates)`：找存在的 `subscriptions.json`，取 **mtime 最新**（同 mtime 取靠前候选），都不存在 → 空库；`load_db()` 用 `data_dir_candidates()`。
+    - `save_db_to(db, candidates)`：按序 `create_dir_all → 写 subscriptions.json.tmp → rename` 原子写，第一个成功的返回 `Ok(实际写入路径 PathBuf)`；全失败 `Err` 带最后一次错误与路径。`save_db(&Db) -> Result<PathBuf, String>`。
+  - `src/sync.rs`：`run_cli_sync` 先建事件循环/窗口，再按 `model::web_profile_candidates()` 逐个 `create_dir_all` + `WebContext::new(Some(dir))` + `WebViewBuilder…build(&window)`；某候选失败打印 `[sync] 候选 <dir> 创建 WebView 失败: <err>，换下一个` 并记入 failures；全失败打印各失败行 + `[sync] 创建 WebView 失败: <最后错误>（本地数据未改动）` 返回 1。成功后第一行打印 `[sync] 登录态数据目录: <实际选中目录>`，随后补打失败候选行与提示行；建成的 `WebContext` 存 `Vec` 留到进程退出（tao `run` 不返回）。`finalize` 用 `save_db` 返回的实际路径打印「已写入数据库」。`--web-probe`（webprobe.rs）同样按候选顺序选第一个能 build 的。
+  - `src/gui.rs`：`match model::save_db(&db) { Ok(_) => … }` 两处适配新签名；其余（含同步子进程透传 `COSTCRAFT_DATA_DIR`）不变。
+  - `.gitignore`：增 `/deliverables/costCraft-data/`；`Cargo.toml` 0.3.1 → 0.3.2。
+- **登录态播种（操作）**：`data\private\web-probe\web`（已登录 ChatGPT+Google）→ ① `%LOCALAPPDATA%\costCraft\web`（PowerShell `Copy-Item -Recurse` 成功：986 文件 / 76,804,745 B）；② `deliverables\costCraft-data\web`（bash `cp -r` 成功：986 文件 / 75M，gitignored）。未删 `%APPDATA%\Roaming\costCraft\web`，未动 `%APPDATA%\costCraft\subscriptions.json`。
+- **验证**：
+  - `cargo test` 16 项全过（原 13 + model 3：`candidates_env_override_and_default_order`、`save_db_falls_back_to_next_candidate_when_first_blocked`、`load_db_picks_latest_mtime_and_reads_old_data`（含无 source 老数据兼容））；debug/release 构建无告警。
+  - 回归 e2e（`COSTCRAFT_DATA_DIR=...\data\private\web-probe` 单候选）：release `sync`「未变 2」rc=0；`help | head -3` 输出 v0.3.2 退出码 0。
+  - 默认候选路径 e2e（沙箱内用 `APPDATA`/`LOCALAPPDATA` 指向 `data\private\fake-env*`，不碰真实 AppData）：A）LocalAppData 第一候选（播种 copy）→ `登录态数据目录: …Local\costCraft\web`、「未变 2」、写入 Roaming 候选 DB；B）把 `Local\costCraft` 放成同名文件堵住 → 打印 `[sync] 候选 …Local\costCraft\web 创建 WebView 失败: 创建目录失败: 目录名称无效。 (os error 267)，换下一个` → 自动用 `deliverables\costCraft-data\web` 成功、「未变 2」；C）Roaming 数据候选不可写 → 写入落到 LocalAppData 候选（`已写入数据库: …Local\costCraft\subscriptions.json`）。测试后清理 fake-env*。
+  - `--web-probe https://example.com/` 冒烟：窗口正常弹出、WM_CLOSE 退出码 0。
+  - release 交付物：`deliverables/costCraft.exe` 7,334,912 B，sha256 `66101e92cc20d00c25f818efdcc3dedf3aa4d5d53c00b532e87cb6527feb562c`，FileVersion/ProductVersion 0.3.2.0，PE Subsystem 2（GUI），`ExtractIconExW` 1 组图标；旧 0.3.1 未被占用直接覆盖（未产生新备份）。
+- **产物**：`src/{model,sync,webprobe,gui}.rs`、`Cargo.toml`/`Cargo.lock`、`.gitignore`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.3.2，gitignored）、`deliverables/costCraft-data/web`（播种，gitignored）、`%LOCALAPPDATA%\costCraft\web`（播种，库外）。
+- **未能验证/遗留**：工具沙箱里没有用「真实 `%APPDATA%`/`%LOCALAPPDATA%`（不覆盖环境变量）」直接跑 `sync`（会读写老大真实 `%APPDATA%\costCraft\subscriptions.json`，按纪律禁止），故默认路径是用 fake-env 覆盖环境变量等价验证；老大机器上 LocalAppData 路径是否一次成功待其点击确认（失败会自动退到 exe 旁 `deliverables\costCraft-data\web`，已播种）。

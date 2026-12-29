@@ -361,7 +361,7 @@ impl GuiApp {
             note: String::new(),
         });
         match model::save_db(&self.db) {
-            Ok(()) => {
+            Ok(_) => {
                 self.toast = Some((
                     format!("已记录续费：{}  {} → {}", name, old, new_expire),
                     true,
@@ -908,7 +908,7 @@ impl eframe::App for GuiApp {
                         if let Some(pos) = self.db.subscriptions.iter().position(|s| s.id == id) {
                             let removed = self.db.subscriptions.remove(pos);
                             match model::save_db(&self.db) {
-                                Ok(()) => {
+                                Ok(_) => {
                                     self.toast =
                                         Some((format!("已删除 #{} {}", removed.id, removed.name), true));
                                 }

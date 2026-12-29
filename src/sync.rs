@@ -761,11 +761,13 @@ fn finalize(chatgpt: Option<ParsedSub>, google: Option<ParsedSub>) -> i32 {
     };
     let today = model::today();
     let outcomes = apply_parsed(&mut db, &parsed, &today);
-    if let Err(e) = model::save_db(&db) {
-        eprintln!("[sync] 写入失败：{}（本地数据未改动）", e);
-        return 1;
-    }
-    let path = model::db_path();
+    let path = match model::save_db(&db) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[sync] 写入失败：{}（本地数据未改动）", e);
+            return 1;
+        }
+    };
     println!("[sync] 已写入数据库: {}", path.display());
     let added = outcomes
         .iter()
@@ -796,23 +798,6 @@ fn finalize(chatgpt: Option<ParsedSub>, google: Option<ParsedSub>) -> i32 {
 /// 说明：tao 的 `EventLoop::run` 不会返回（退出时直接 `std::process::exit`），
 /// 因此合并写库与退出码在事件循环内完成，通过 `ControlFlow::ExitWithCode` 传出。
 pub fn run_cli_sync() -> i32 {
-    // WebView2 的登录态（cookie/缓存）持久化在 <data_dir>/web，独立于用户日常浏览器；跨进程复用
-    let dir: PathBuf = model::data_dir().join("web");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!(
-            "[sync] 创建 {} 失败: {}（本地数据未改动）",
-            dir.display(),
-            e
-        );
-        return 1;
-    }
-    println!("[sync] 登录态数据目录: {}", dir.display());
-    println!("[sync] 正在同步，请在窗口里完成登录（如已登录会自动读取并关闭）");
-    println!(
-        "[sync] 依次读取 ChatGPT 账单页（{}）与 Google 订阅页（{}）",
-        CHATGPT_URL, GOOGLE_URL
-    );
-
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
         .with_title("costCraft · 账号同步（正在打开 ChatGPT 账单页…）")
@@ -839,9 +824,32 @@ pub fn run_cli_sync() -> i32 {
         chatgpt_renav: false,
     }));
 
-    let mut context = WebContext::new(Some(dir.clone()));
-    let sh = shared.clone();
-    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+    // WebView2 用户数据目录候选（登录态跨进程持久、独立于用户日常浏览器）：
+    // 设了 COSTCRAFT_DATA_DIR → 只有 <data_dir>/web；
+    // 否则 [%LOCALAPPDATA%\costCraft\web, <exe目录>\costCraft-data\web]。
+    // 实测 profile 放 Roaming 会报 0x800700AA「请求的资源在使用中」，故不放 Roaming；第一候选失败按序回退。
+    let candidates = model::web_profile_candidates();
+    // 建成的 WebContext 需与 WebView 同生命周期，留到进程退出（事件循环不返回）
+    let mut contexts: Vec<WebContext> = Vec::new();
+    let mut built: Option<wry::WebView> = None;
+    let mut active_dir: Option<PathBuf> = None;
+    let mut failures: Vec<String> = Vec::new();
+    let mut last_err = String::from("没有可用的 WebView2 数据目录候选");
+    for dir in &candidates {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            let msg = format!("创建目录失败: {}", e);
+            failures.push(format!(
+                "[sync] 候选 {} 创建 WebView 失败: {}，换下一个",
+                dir.display(),
+                msg
+            ));
+            last_err = msg;
+            continue;
+        }
+        contexts.push(WebContext::new(Some(dir.clone())));
+        let ctx = contexts.last_mut().expect("just pushed");
+        let sh = shared.clone();
+        let mut builder = WebViewBuilder::new_with_web_context(ctx)
         .with_url(CHATGPT_URL)
         .with_initialization_script(SYNC_JS)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -927,20 +935,45 @@ pub fn run_cli_sync() -> i32 {
                 Stage::Done | Stage::Failed => {}
             }
         });
-    #[cfg(target_os = "windows")]
-    {
-        use wry::WebViewBuilderExtWindows;
-        // 本机 WebView2 渲染进程沙箱起不来（只有 browser/gpu/utility、无 renderer，窗口白屏，
-        // 与艾特阅读白屏同症状）；实测 --no-sandbox 后正常加载渲染（同 --web-probe，见 pitfalls）。
-        builder = builder.with_additional_browser_args("--no-sandbox");
-    }
-    let webview = match builder.build(&window) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("[sync] 创建 WebView 失败: {}（本地数据未改动）", e);
-            return 1;
+        #[cfg(target_os = "windows")]
+        {
+            use wry::WebViewBuilderExtWindows;
+            // 本机 WebView2 渲染进程沙箱起不来（只有 browser/gpu/utility、无 renderer，窗口白屏，
+            // 与艾特阅读白屏同症状）；实测 --no-sandbox 后正常加载渲染（同 --web-probe，见 pitfalls）。
+            builder = builder.with_additional_browser_args("--no-sandbox");
         }
+        match builder.build(&window) {
+            Ok(w) => {
+                built = Some(w);
+                active_dir = Some(dir.clone());
+                break;
+            }
+            Err(e) => {
+                failures.push(format!(
+                    "[sync] 候选 {} 创建 WebView 失败: {}，换下一个",
+                    dir.display(),
+                    e
+                ));
+                last_err = e.to_string();
+            }
+        }
+    }
+    let (Some(webview), Some(active_dir)) = (built, active_dir) else {
+        for f in &failures {
+            println!("{}", f);
+        }
+        eprintln!("[sync] 创建 WebView 失败: {}（本地数据未改动）", last_err);
+        return 1;
     };
+    println!("[sync] 登录态数据目录: {}", active_dir.display());
+    for f in &failures {
+        println!("{}", f);
+    }
+    println!("[sync] 正在同步，请在窗口里完成登录（如已登录会自动读取并关闭）");
+    println!(
+        "[sync] 依次读取 ChatGPT 账单页（{}）与 Google 订阅页（{}）",
+        CHATGPT_URL, GOOGLE_URL
+    );
 
     let timeout_secs = std::env::var("COSTCRAFT_SYNC_TIMEOUT")
         .ok()
