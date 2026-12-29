@@ -523,8 +523,15 @@ fn toggle(ui: &mut Ui, on: &mut bool, p: &Palette) {
     }
 }
 
+/// 分段控件 interact id（抽成纯函数便于单测）：scope_id + salt + 段序号。
+fn segment_id(scope_id: egui::Id, salt: &str, i: usize) -> egui::Id {
+    scope_id.with((salt, i))
+}
+
 /// 精致分段控件（选中态白底 + 轻阴影 + 主色粗体字；未选中灰字 hover 变深）。
-fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], selected: &mut usize) {
+/// `id_salt` 必须唯一：egui 匿名子 Ui 的 scope_id 全是父 scope_id + "child"，
+/// 不同位置的 `segmented` 若共用相同 salt 会导致 interact id 撞车致点击失效（坑 23）。
+fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], selected: &mut usize, id_salt: &str) {
     let font_sel = f_bold(12.5);
     let font_unsel = f_reg(12.5);
     let h = 34.0;
@@ -543,7 +550,7 @@ fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], selected: &mut usize) {
             Pos2::new(x, rect.top() + pad),
             Vec2::new(seg_w[i], h - pad * 2.0),
         );
-        let resp = ui.interact(r, ui.scope_id().with(("seg", i)), Sense::click());
+        let resp = ui.interact(r, segment_id(ui.scope_id(), id_salt, i), Sense::click());
         if *selected == i {
             painter.add(
                 Shadow {
@@ -1322,7 +1329,7 @@ impl GuiApp {
                 ui.add_space(14.0);
                 // M7 视图切换：订阅 / 花费（切视图不丢筛选与搜索状态）
                 let mut view_idx = if self.view == View::Cost { 1 } else { 0 };
-                segmented(ui, p, &["订阅", "花费"], &mut view_idx);
+                segmented(ui, p, &["订阅", "花费"], &mut view_idx, "view_toggle");
                 self.view = if view_idx == 1 { View::Cost } else { View::Subs };
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "＋ 新增订阅", BtnKind::Primary, true) {
@@ -1424,7 +1431,7 @@ impl GuiApp {
     fn toolbar(&mut self, ui: &mut Ui, p: &Palette, today: &str, shown: usize) {
         ui.horizontal(|ui| {
             let mut idx = self.filter.index();
-            segmented(ui, p, &["全部", "已过期", "今天到期", "临期", "正常", "余额"], &mut idx);
+            segmented(ui, p, &["全部", "已过期", "今天到期", "临期", "正常", "余额"], &mut idx, "filter_seg");
             self.filter = Filter::from_index(idx);
             ui.add_space(6.0);
             search_box(ui, p, &mut self.query);
@@ -2852,4 +2859,68 @@ pub fn run_gui() -> eframe::Result<()> {
             Ok(Box::new(GuiApp::new(icon_tex)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 坑 23：egui 匿名子 Ui 的 scope_id 全是父 scope_id + "child"，不同位置的
+    /// `segmented` 若共用相同 salt 会导致 interact id 撞车致点击失效。
+    /// 修复：interact id 必须带显式唯一 `id_salt`。
+    #[test]
+    fn segment_id_uniqueness_across_salts() {
+        let scope = egui::Id::unique("test_scope");
+        // 同一 scope、不同 salt、同一段序号 → id 必须不同
+        assert_ne!(
+            segment_id(scope, "view_toggle", 0),
+            segment_id(scope, "filter_seg", 0),
+            "不同 id_salt 的 interact id 相同 = id 撞车"
+        );
+        // 同一 salt、不同段序号 → 不同 id
+        assert_ne!(
+            segment_id(scope, "view_toggle", 0),
+            segment_id(scope, "view_toggle", 1),
+        );
+        assert_ne!(
+            segment_id(scope, "filter_seg", 0),
+            segment_id(scope, "filter_seg", 1),
+        );
+        // 同一 salt、同一段序号 → id 相同（预期行为）
+        assert_eq!(
+            segment_id(scope, "view_toggle", 0),
+            segment_id(scope, "view_toggle", 0),
+        );
+    }
+
+    #[test]
+    fn segmented_two_calls_different_salts_no_panic() {
+        // 两次调用 segmented（不同 salt）在同一 Ui 里不 panic、不撞车
+        egui::__run_test_ui(|ui| {
+            let p = palette();
+            let mut sel_a = 0usize;
+            let mut sel_b = 0usize;
+            segmented(ui, &p, &["X", "Y"], &mut sel_a, "salt_alpha");
+            segmented(ui, &p, &["X", "Y"], &mut sel_b, "salt_beta");
+            assert_eq!(sel_a, 0);
+            assert_eq!(sel_b, 0);
+        });
+    }
+
+    #[test]
+    fn segmented_ids_differ_in_same_ui() {
+        // 同一 Ui 里两个 segment_id（不同 salt）互不相同
+        egui::__run_test_ui(|ui| {
+            let p = palette();
+            let mut sel_a = 0usize;
+            let mut sel_b = 0usize;
+            let id_a = segment_id(ui.scope_id(), "salt_alpha", 0);
+            let id_b = segment_id(ui.scope_id(), "salt_beta", 0);
+            assert_ne!(id_a, id_b, "同 scope 不同 salt 的 interact id 相同 = 撞车");
+            segmented(ui, &p, &["X", "Y"], &mut sel_a, "salt_alpha");
+            segmented(ui, &p, &["X", "Y"], &mut sel_b, "salt_beta");
+            assert_eq!(sel_a, 0);
+            assert_eq!(sel_b, 0);
+        });
+    }
 }

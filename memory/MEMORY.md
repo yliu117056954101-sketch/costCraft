@@ -270,3 +270,10 @@
   - 附件下载：https://github.com/yliu117056954101-sketch/costCraft/releases/download/v0.9.0/costCraft.exe
 - **HEAD / 标签**：HEAD = `60da5e1`（README 下载入口提交）；标签 `v0.9.0` 指向 `07c6320`（脱敏后 HEAD，与发布 exe 一致）。
 - **遗留**：GitHub Pages 未配置（暂不需要）；后续版本发版流程 = 版本号 → 脱敏复查 → build → 创建 Release → 上传附件 → 推送。
+
+## 2026-12-29 M7.1 修复分段控件 interact id 撞车（v0.9.1）
+
+- **反馈**：桌面端顶栏「订阅 | 花费」切换里点「花费」没反应（截图确认按钮外观正常）。
+- **根因（大管家只读定位）**：egui 0.38 里匿名子 Ui 的 `scope_id` 全是父 scope_id + `"child"`（`Ui::new_child` 默认 `IdSource::Child("child")`，不区分位置），顶栏「订阅/花费」切换（`allocate_ui_with_layout` 直接子 Ui）与下方筛选行（同样匿名子 Ui）拿到**相同的 scope_id**，`("seg", i)` 的 interact id 在两处撞车——点「花费」的点击被 id 相同的另一控件吞掉。
+- **修复**：`segmented` 增加参数 `id_salt: &str`，interact id 改为 `segment_id(ui.scope_id(), id_salt, i)`（抽成纯函数便于单测）；两个调用点分别传 `"view_toggle"` / `"filter_seg"`；全文件唯一 `ui.interact` 调用，无同类撞车。
+- **验证**：`cargo test` 60/60（57 + 新 3：`segment_id_uniqueness_across_salts`、`segmented_two_calls_different_salts_no_panic`、`segmented_ids_differ_in_same_ui`——后者在 `egui::__run_test_ui` 里验证同 scope 不同 salt 的 interact id 互不相同）；debug/release 零告警；release exe `help | head -3` 输出 v0.9.1；GUI 后台截图（`data/private/cost-m7`）订阅态与花费态各一张，960 与 820 最小宽均不挤压不重叠。
