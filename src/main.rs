@@ -1,13 +1,15 @@
 //! costCraft：个人 AI 付费订阅到期监测与记录（Rust，原生 egui 桌面端 + CLI，本地 JSON）。
 //! 无参数启动 → 桌面端（GUI）；带子命令 → 命令行。
-//! 当前范围：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）+ 账号同步（WebView2 读取订阅页）；花费计算暂不做（仅保留价格字段记录）。
-//! 用法：costCraft <add|list|check|renew|remove|show|export|sync|help> ...
+//! 当前范围：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）+ 账号同步（WebView2 读取订阅页）
+//! + 花费计算（M7：多币种统一折算人民币 CNY，手动汇率表）。
+//! 用法：costCraft <add|list|check|renew|remove|show|export|sync|cost|rate|help> ...
 //!
 //! Windows 子系统：release 为 GUI 子系统（双击桌面端不再附带黑色控制台窗口）；
 //! debug/测试保持 console 子系统方便看输出；release 下命令行子命令由 `attach_parent_console()`
 //! 挂接父进程控制台（或沿用已有的管道/重定向句柄），保证 `help` / `list` / `sync` 等仍能打印。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cost;
 mod date;
 mod gui;
 mod model;
@@ -126,6 +128,8 @@ fn main() {
         "show" => cmd_show(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "sync" => cmd_sync(&args[1..]),
+        "cost" => cmd_cost(&args[1..]),
+        "rate" => cmd_rate(&args[1..]),
         "help" | "-h" | "--help" => {
             print_help();
             0
@@ -160,8 +164,16 @@ fn print_help() {
                                 （已登录会自动读取并关闭；首次需在窗口里登录一次）
                                 --if-due / --auto：距上次成功同步不足 24 小时则直接打印
                                 「未到同步时间（上次 …），跳过」并返回 0（供任务计划程序/开机脚本调用）
+  costCraft cost [--by-month]    花费报表：多币种统一折算成人民币（CNY）
+                                总月均 / 总年化 / 累计已花费（保守口径）/ 按币种 / 按服务占比 / 逐条明细
+                                --by-month：额外输出近 6 个月每月折合支出（按周期推算）
+  costCraft rate list             列出汇率表（币种 / 定点汇率 / 生效日期 / 来源）
+  costCraft rate set <CUR> <定点值> [--as-of YYYY-MM-DD] [--source manual]
+                                设置某币种兑人民币汇率（定点字符串，4 位小数，如 7.1000）
+  costCraft rate rm <CUR>         删除某币种汇率
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
+汇率: %APPDATA%\costCraft\rates.json（手动维护；CNY 为基准币种，汇率恒为 1:1）
 调试: COSTCRAFT_TODAY=YYYY-MM-DD 可覆盖「今天」（测试用）"#,
         env!("CARGO_PKG_VERSION"),
         DEFAULT_WARN_DAYS
@@ -898,4 +910,460 @@ fn cmd_export(args: &[String]) -> i32 {
     }
     println!("已导出 {} 条记录到 {}（含价格等敏感信息，注意妥善保管）", db.subscriptions.len(), out);
     0
+}
+
+// ---------------------------------------------------------------------------
+// M7 花费计算：CLI（cost / rate）
+// ---------------------------------------------------------------------------
+
+/// 汇率展示文本：基准币种 1.0000；缺汇率显示「缺汇率」；不计入汇总的记录（非因缺汇率）显示「—」。
+fn rate_text_of(item: &cost::ItemCost) -> String {
+    match item.rate_fixed {
+        Some(f) => cost::format_rate_fixed(f),
+        None => {
+            if item.note.starts_with("缺汇率") || item.note.starts_with("缺币种") {
+                "缺汇率".to_string()
+            } else {
+                "—".to_string()
+            }
+        }
+    }
+}
+
+/// 花费报表（`costCraft cost [--by-month]`）：多币种统一折算人民币（CNY）。
+fn cmd_cost(args: &[String]) -> i32 {
+    let mut by_month = false;
+    for a in args {
+        match a.as_str() {
+            "--by-month" => by_month = true,
+            other => {
+                eprintln!("未知参数: {}（用法: costCraft cost [--by-month]）", other);
+                return 2;
+            }
+        }
+    }
+    let db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let today = model::today();
+    let rates_path = cost::rates_path();
+    let rates_opt = match cost::load_rates() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let rates = rates_opt.clone().unwrap_or_default();
+    let totals = cost::totals(&db.subscriptions, &rates, &today);
+
+    println!(
+        "花费报表 · 基准币种 {} ｜ 今天 {}",
+        cost::BASE_CURRENCY,
+        today
+    );
+    match &rates_opt {
+        Some(t) => println!(
+            "汇率来源：手动维护 {}（{} 个币种；{} 为基准币种，汇率恒为 1:1）",
+            rates_path.display(),
+            t.rates.len(),
+            cost::BASE_CURRENCY
+        ),
+        None => println!(
+            "汇率来源：未找到汇率表 {}（仅有 {} 记录可折算；用 `costCraft rate set <CUR> <值>` 维护）",
+            rates_path.display(),
+            cost::BASE_CURRENCY
+        ),
+    }
+    println!();
+
+    // 三行汇总
+    println!(
+        "{}  {}",
+        pad("总月均成本（折合 CNY）", 26),
+        cost::fmt_cny(totals.total_monthly_cny)
+    );
+    println!(
+        "{}  {}",
+        pad("总年化成本（折合 CNY）", 26),
+        cost::fmt_cny(totals.total_annual_cny)
+    );
+    println!(
+        "{}  {}",
+        pad("累计已花费（保守口径）", 26),
+        cost::fmt_cny(totals.total_spent_cny)
+    );
+    println!(
+        "（累计口径：已完成整周期数 × 原价 × 汇率；当前未走完的周期不计；不含一次性与余额型）"
+    );
+
+    // 按币种明细
+    println!("\n按币种明细：");
+    if totals.per_currency.is_empty() {
+        println!("  （无可折算的订阅型记录）");
+    } else {
+        let head = ["币种", "条数", "原价合计", "折合月均", "折合年化", "累计已花费"];
+        let mut w = [4usize, 4, 12, 12, 12, 12];
+        let rows: Vec<[String; 6]> = totals
+            .per_currency
+            .iter()
+            .map(|c| {
+                [
+                    c.currency.clone(),
+                    c.count.to_string(),
+                    format!("{} {}", cost::fmt_amount(c.original_cents), c.currency),
+                    cost::fmt_cny(c.monthly_cny),
+                    cost::fmt_cny(c.annual_cny),
+                    cost::fmt_cny(c.spent_cny),
+                ]
+            })
+            .collect();
+        for r in &rows {
+            for i in 0..6 {
+                w[i] = w[i].max(disp_width(&r[i]));
+            }
+        }
+        println!(
+            "  {} {} {} {} {} {}",
+            pad(head[0], w[0]),
+            pad(head[1], w[1]),
+            pad(head[2], w[2]),
+            pad(head[3], w[3]),
+            pad(head[4], w[4]),
+            head[5]
+        );
+        for r in &rows {
+            println!(
+                "  {} {} {} {} {} {}",
+                pad(&r[0], w[0]),
+                pad(&r[1], w[1]),
+                pad(&r[2], w[2]),
+                pad(&r[3], w[3]),
+                pad(&r[4], w[4]),
+                r[5]
+            );
+        }
+    }
+
+    // 按服务占比
+    println!("\n按服务占比（按折合月均）：");
+    if totals.per_service.is_empty() {
+        println!("  （无可折算的订阅型记录）");
+    } else {
+        let name_w = totals
+            .per_service
+            .iter()
+            .map(|s| disp_width(&s.service))
+            .max()
+            .unwrap_or(4)
+            .max(4);
+        for s in &totals.per_service {
+            let bp = cost::share_basis_points(s.monthly_cny, totals.total_monthly_cny);
+            let bar_len = ((bp as usize * 24) / 10_000).max(if bp > 0 { 1 } else { 0 });
+            let bar = "█".repeat(bar_len);
+            println!(
+                "  {}  {}  {:>6}%  {}",
+                pad(&s.service, name_w),
+                pad(&cost::fmt_cny(s.monthly_cny), 12),
+                format!("{:.1}", bp as f64 / 100.0),
+                bar
+            );
+        }
+    }
+
+    // 逐条明细
+    println!("\n逐条明细：");
+    if totals.items.is_empty() {
+        println!("  （没有订阅型记录）");
+    } else {
+        let head = ["名称", "原价", "币种", "汇率", "折合月均", "折合年化", "累计已花费"];
+        let mut w = [8usize, 10, 6, 8, 11, 12, 12];
+        let rows: Vec<[String; 7]> = totals
+            .items
+            .iter()
+            .map(|it| {
+                let price = if it.price_raw.trim().is_empty() {
+                    "-".to_string()
+                } else {
+                    it.price_raw.trim().to_string()
+                };
+                let cur = if it.currency.is_empty() {
+                    "-".to_string()
+                } else {
+                    it.currency.clone()
+                };
+                let m = it
+                    .monthly_cny
+                    .map(cost::fmt_cny)
+                    .unwrap_or_else(|| "—".to_string());
+                let a = it
+                    .annual_cny
+                    .map(cost::fmt_cny)
+                    .unwrap_or_else(|| "—".to_string());
+                let sp = it
+                    .spent_cny
+                    .map(cost::fmt_cny)
+                    .unwrap_or_else(|| "—".to_string());
+                [
+                    disp_trunc(&it.name, 24),
+                    price,
+                    cur,
+                    rate_text_of(it),
+                    m,
+                    a,
+                    sp,
+                ]
+            })
+            .collect();
+        for r in &rows {
+            for i in 0..7 {
+                w[i] = w[i].max(disp_width(&r[i]));
+            }
+        }
+        println!(
+            "  {} {} {} {} {} {} {}",
+            pad(head[0], w[0]),
+            pad(head[1], w[1]),
+            pad(head[2], w[2]),
+            pad(head[3], w[3]),
+            pad(head[4], w[4]),
+            pad(head[5], w[5]),
+            head[6]
+        );
+        for (idx, r) in rows.iter().enumerate() {
+            println!(
+                "  {} {} {} {} {} {} {}",
+                pad(&r[0], w[0]),
+                pad(&r[1], w[1]),
+                pad(&r[2], w[2]),
+                pad(&r[3], w[3]),
+                pad(&r[4], w[4]),
+                pad(&r[5], w[5]),
+                r[6]
+            );
+            let note = &totals.items[idx].note;
+            if !note.is_empty() && !totals.items[idx].counted {
+                println!("  {}{}", " ".repeat(w[0] + 2), note);
+            }
+        }
+    }
+
+    // 余额型（按需充值，不计入月均）
+    if !totals.balance_items.is_empty() {
+        println!("\n按需充值 · 不计入月均：");
+        for b in &totals.balance_items {
+            let bal = b
+                .balance
+                .as_deref()
+                .map(|v| format!("余额 ¥{} {}", v, b.currency))
+                .unwrap_or_else(|| "余额 -".to_string());
+            let spent = b
+                .total_spent
+                .as_deref()
+                .map(|v| format!("累计消费 ¥{} {}", v, b.currency))
+                .unwrap_or_else(|| "累计消费 -".to_string());
+            println!("  {}    {}    {}", disp_trunc(&b.name, 24), bal, spent);
+        }
+    }
+
+    // 近 6 个月折合支出
+    if by_month {
+        println!("\n近 6 个月折合支出（按周期推算）：");
+        for (ym, v) in cost::monthly_breakdown(&db.subscriptions, &rates, &today, 6) {
+            println!("  {}  {}", ym, cost::fmt_cny(v));
+        }
+    }
+
+    // 缺汇率 / 缺价格提示
+    println!();
+    if !totals.missing_currencies.is_empty() {
+        println!(
+            "⚠ 缺汇率：{}（相关记录已排除出汇总，不按 1:1 蒙混；用 `costCraft rate set` 补齐）",
+            totals.missing_currencies.join("、")
+        );
+    }
+    if totals.missing_price_count > 0 {
+        println!(
+            "⚠ 缺价格：{} 条记录没有价格，未计入汇总（可手工补 price / currency）",
+            totals.missing_price_count
+        );
+    }
+    if totals.missing_currencies.is_empty() && totals.missing_price_count == 0 {
+        println!("所有订阅型记录均已计入汇总。");
+    }
+    0
+}
+
+/// 汇率表维护（`costCraft rate list|set|rm`）。
+fn cmd_rate(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft rate list | set <CUR> <定点值> [--as-of YYYY-MM-DD] [--source manual] | rm <CUR>");
+        return 2;
+    }
+    let path = cost::rates_path();
+    match args[0].as_str() {
+        "list" | "ls" => {
+            let t = match cost::load_rates() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            let Some(t) = t else {
+                println!("未找到汇率表 {}（用 `costCraft rate set <CUR> <值>` 创建）", path.display());
+                println!("注：{} 为基准币种，汇率恒为 1:1，无需维护。", cost::BASE_CURRENCY);
+                return 0;
+            };
+            println!("汇率表 {}（版本 {}）", path.display(), t.version);
+            println!(
+                "  {}  {}  {}  {}",
+                pad("币种", 6),
+                pad("汇率", 10),
+                pad("生效日期", 12),
+                "来源"
+            );
+            for (cur, r) in &t.rates {
+                println!(
+                    "  {}  {}  {}  {}",
+                    pad(cur, 6),
+                    pad(&r.rate, 10),
+                    pad(if r.as_of.is_empty() { "-" } else { &r.as_of }, 12),
+                    if r.source.is_empty() { "-" } else { &r.source }
+                );
+            }
+            println!("注：{} 为基准币种，汇率恒为 1:1（不在表里维护）。", cost::BASE_CURRENCY);
+            0
+        }
+        "set" | "add" => {
+            if args.len() < 3 {
+                eprintln!("用法: costCraft rate set <CUR> <定点值> [--as-of YYYY-MM-DD] [--source manual]");
+                return 2;
+            }
+            let cur = args[1].trim().to_uppercase();
+            if !cost::is_currency_code(&cur) {
+                eprintln!("币种代码无效: {}（应为 3 位大写字母，如 USD）", args[1]);
+                return 2;
+            }
+            let value = args[2].trim();
+            if let Err(e) = cost::parse_rate_fixed(value) {
+                eprintln!("{}（如 7.1000，4 位小数的定点数）", e);
+                return 2;
+            }
+            let mut as_of = String::new();
+            let mut source = "manual".to_string();
+            let mut i = 3usize;
+            while i < args.len() {
+                let Some(pr) = parse_common_flag(args, &mut i) else {
+                    eprintln!("未知参数: {}（选项需以 -- 开头）", args[i]);
+                    return 2;
+                };
+                let (k, v) = match pr {
+                    Ok(kv) => kv,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        return 2;
+                    }
+                };
+                match k {
+                    "as-of" => {
+                        if !date::is_valid(v.trim()) {
+                            eprintln!("--as-of 日期无效: {}（应为 YYYY-MM-DD）", v);
+                            return 2;
+                        }
+                        as_of = v.trim().to_string();
+                    }
+                    "source" => source = v.trim().to_string(),
+                    other => {
+                        eprintln!("未知选项: --{}", other);
+                        return 2;
+                    }
+                }
+            }
+            let mut t = match cost::load_rates() {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            t.version = 1;
+            t.rates.insert(
+                cur.clone(),
+                cost::Rate {
+                    rate: value.to_string(),
+                    as_of: if as_of.is_empty() {
+                        model::today()
+                    } else {
+                        as_of.clone()
+                    },
+                    source: source.clone(),
+                },
+            );
+            match cost::save_rates(&t) {
+                Ok(p) => {
+                    println!(
+                        "已设置 {} 汇率 = {}（1 {} = {} {}）→ {}",
+                        cur,
+                        value,
+                        cur,
+                        value,
+                        cost::BASE_CURRENCY,
+                        p.display()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    1
+                }
+            }
+        }
+        "rm" | "remove" | "del" => {
+            if args.len() < 2 {
+                eprintln!("用法: costCraft rate rm <CUR>");
+                return 2;
+            }
+            let cur = args[1].trim().to_uppercase();
+            let mut t = match cost::load_rates() {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            if t.rates.remove(&cur).is_none() {
+                eprintln!("汇率表里没有 {}（当前：{}）", cur, {
+                    let list = t.currencies().join("、");
+                    if list.is_empty() {
+                        "（空）".to_string()
+                    } else {
+                        list
+                    }
+                });
+                return 1;
+            }
+            match cost::save_rates(&t) {
+                Ok(p) => {
+                    println!("已删除 {} 的汇率 → {}", cur, p.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}", e);
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "未知子命令: {}（用法: costCraft rate list | set <CUR> <值> | rm <CUR>）",
+                other
+            );
+            2
+        }
+    }
 }

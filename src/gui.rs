@@ -1,10 +1,13 @@
-//! costCraft 桌面端（egui/eframe 原生自绘，不依赖 WebView）—— M4 视觉改版（v0.4.0）。
+//! costCraft 桌面端（egui/eframe 原生自绘，不依赖 WebView）—— M4 视觉改版（v0.4.0）+ M7 花费视图（v0.8.0）。
 //! 设计语言：墨蓝 + 琥珀（与图标一致）；冷调浅灰蓝画布 + 纯白卡片 + 发丝边 + 轻阴影；
 //! 微软雅黑「常规 / 粗体」双 Family 字体层级（粗体标题与数字 / 常规正文 / 弱化辅助）。
-//! 功能不变：订阅列表（状态/到期/筛选/搜索）+ 新增/编辑/续费/删除 + 同步账号 + 本地 JSON 持久化。
+//! 功能：订阅列表（状态/到期/筛选/搜索）+ 新增/编辑/续费/删除 + 同步账号 + 本地 JSON 持久化
+//! + 花费视图（M7：多币种统一折算人民币 CNY，手动汇率表）。
 //! 数据与命令行共用 `model`（`COSTCRAFT_DATA_DIR` 覆盖；默认三级回退见 model.rs）。
-//! 开发开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm` 启动即打开对应弹窗；`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框。
+//! 开发开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|formerr|cost|cost_rate` 启动即打开对应弹窗/视图；
+//! `COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框。
 
+use crate::cost;
 use crate::date;
 use crate::model::{self, Cycle, Db, RenewRecord, Subscription};
 use eframe::egui;
@@ -788,6 +791,34 @@ enum CardAction {
     Delete(String, String),
 }
 
+/// 顶部视图切换（M7）：订阅列表 / 花费报表。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Subs,
+    Cost,
+}
+
+/// 汇率编辑弹窗表单（M7）。
+struct RateForm {
+    currency: String,
+    rate: String,
+    as_of: String,
+    source: String,
+    error: String,
+}
+
+impl RateForm {
+    fn new(currency: &str, rate: &str, as_of: &str, source: &str) -> Self {
+        RateForm {
+            currency: currency.to_string(),
+            rate: rate.to_string(),
+            as_of: as_of.to_string(),
+            source: source.to_string(),
+            error: String::new(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 应用状态
 // ---------------------------------------------------------------------------
@@ -796,6 +827,14 @@ pub struct GuiApp {
     db: Db,
     filter: Filter,
     query: String,
+    /// 当前视图（M7：订阅 / 花费）；切换不丢筛选与搜索状态。
+    view: View,
+    /// 手动维护的汇率表（M7）。
+    rates: cost::RateTable,
+    /// 汇率表是否已存在（不存在时提示去创建）。
+    rates_exists: bool,
+    /// 汇率编辑弹窗（M7）。
+    rate_form: Option<RateForm>,
     form: Option<FormState>,
     confirm_delete: Option<(String, String)>,
     toast: Option<Toast>,
@@ -819,6 +858,10 @@ impl GuiApp {
             db: Db::default(),
             filter: Filter::All,
             query: String::new(),
+            view: View::Subs,
+            rates: cost::RateTable::default(),
+            rates_exists: false,
+            rate_form: None,
             form: None,
             confirm_delete: None,
             toast: None,
@@ -832,6 +875,14 @@ impl GuiApp {
         };
         match model::load_db() {
             Ok(db) => app.db = db,
+            Err(e) => app.set_toast(e, false),
+        }
+        match cost::load_rates() {
+            Ok(Some(t)) => {
+                app.rates = t;
+                app.rates_exists = true;
+            }
+            Ok(None) => {}
             Err(e) => app.set_toast(e, false),
         }
         // 开发开关（截图核对用，不影响正常启动）
@@ -853,6 +904,22 @@ impl GuiApp {
                     if let Some(s) = app.db.subscriptions.first() {
                         app.confirm_delete = Some((s.id.clone(), s.name.clone()));
                     }
+                }
+                "cost" => {
+                    // 截图核对用：直接进入花费视图
+                    app.view = View::Cost;
+                }
+                "cost_rate" => {
+                    // 截图核对用：花费视图 + 汇率编辑弹窗
+                    app.view = View::Cost;
+                    let (cur, r) = app
+                        .rates
+                        .rates
+                        .iter()
+                        .next()
+                        .map(|(c, r)| (c.clone(), r.rate.clone()))
+                        .unwrap_or_else(|| (String::new(), String::new()));
+                    app.rate_form = Some(RateForm::new(&cur, &r, "2026-12-29", "manual"));
                 }
                 "toast" => app.set_toast("同步完成：共 5 条（新增 0，更新 0，未变 5）", true),
                 "toast_err" => app.set_toast("同步失败：等待 ChatGPT 账单页超时（240 秒；请在窗口里完成登录后重试）（本地数据未改动）", false),
@@ -1252,6 +1319,11 @@ impl GuiApp {
                         ui.label(rtxt(format!("上次同步 {}", last_sync), 11.0, p.muted));
                     });
                 });
+                ui.add_space(14.0);
+                // M7 视图切换：订阅 / 花费（切视图不丢筛选与搜索状态）
+                let mut view_idx = if self.view == View::Cost { 1 } else { 0 };
+                segmented(ui, p, &["订阅", "花费"], &mut view_idx);
+                self.view = if view_idx == 1 { View::Cost } else { View::Subs };
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "＋ 新增订阅", BtnKind::Primary, true) {
                         self.form = Some(FormState::new());
@@ -1438,8 +1510,7 @@ impl GuiApp {
     }
 
     /// 筛选/搜索无结果。
-    fn no_match_state(&mut self, ui: &mut Ui, p: &Palette) {
-        let h = ui.available_height().max(220.0);
+    fn no_match_state(&mut self, ui: &mut Ui, p: &Palette) {        let h = ui.available_height().max(220.0);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), h),
             egui::Layout::top_down(Align::Center),
@@ -1463,6 +1534,558 @@ impl GuiApp {
                 }
             },
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // M7 花费视图（多币种统一折算人民币 CNY）
+    // -----------------------------------------------------------------------
+
+    /// 花费视图整体：4 张 KPI 卡 + 按服务占比 + 逐条明细 + 余额型单列 + 汇率表。
+    fn cost_view(&mut self, ui: &mut Ui, p: &Palette, today: &str) {
+        let totals = cost::totals(&self.db.subscriptions, &self.rates, today);
+        egui::ScrollArea::vertical()
+            .id_salt("cost_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 14.0;
+                self.cost_kpi_row(ui, p, &totals);
+                self.cost_service_share(ui, p, &totals);
+                self.cost_detail_table(ui, p, &totals);
+                self.cost_balance_section(ui, p, &totals);
+                self.cost_rates_section(ui, p);
+            });
+    }
+
+    /// 4 张 KPI 卡：总月均 / 总年化 / 累计已花费 / 缺失汇率提示条数。
+    fn cost_kpi_row(&mut self, ui: &mut Ui, p: &Palette, t: &cost::Totals) {
+        let missing_label = if t.missing_currencies.is_empty() {
+            "无".to_string()
+        } else {
+            format!("{} 条", t.missing_records)
+        };
+        let items: [(&str, String, Color32); 4] = [
+            ("总月均（CNY）", cost::fmt_cny(t.total_monthly_cny), p.accent),
+            ("总年化（CNY）", cost::fmt_cny(t.total_annual_cny), p.green),
+            ("累计已花费（CNY）", cost::fmt_cny(t.total_spent_cny), p.amber),
+            ("缺汇率记录", missing_label, if t.missing_currencies.is_empty() { p.teal } else { p.red }),
+        ];
+        let gap = 10.0;
+        let avail = ui.available_width();
+        let w = ((avail - gap * 3.0) / 4.0).floor();
+        let h = 84.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, value, color) in items {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                let painter = ui.painter().clone();
+                painter.add(card_shadow().as_shape(rect, CornerRadius::same(14)));
+                painter.rect_filled(rect, CornerRadius::same(14), p.card);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+                let x = rect.left() + 14.0;
+                painter.circle_filled(Pos2::new(x + 4.0, rect.top() + 23.0), 4.0, color);
+                painter.text(
+                    Pos2::new(x + 15.0, rect.top() + 23.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    f_reg(12.0),
+                    p.sub,
+                );
+                let val_col = if label == "缺汇率记录" && !t.missing_currencies.is_empty() {
+                    p.red
+                } else {
+                    p.ink
+                };
+                painter.text(
+                    Pos2::new(x, rect.top() + 55.0),
+                    Align2::LEFT_CENTER,
+                    value,
+                    f_bold(26.0),
+                    val_col,
+                );
+            }
+        });
+        if !t.missing_currencies.is_empty() {
+            ui.add_space(8.0);
+            egui::Frame::new()
+                .fill(soft_of(p.red))
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(rtxt(
+                            format!(
+                                "缺汇率 {}：相关记录已排除出汇总（不按 1:1 蒙混），请在下方汇率表补齐",
+                                t.missing_currencies.join("、")
+                            ),
+                            12.0,
+                            p.red,
+                        ));
+                    });
+                });
+        }
+    }
+
+    /// 「按服务占比」条形列表（纯色块 + 百分比）。
+    fn cost_service_share(&mut self, ui: &mut Ui, p: &Palette, t: &cost::Totals) {
+        section_title(ui, p, "按服务占比（按折合月均）");
+        if t.per_service.is_empty() {
+            ui.label(rtxt("暂无可折算的订阅型记录（缺价格 / 缺汇率的记录不计入）", 12.0, p.muted));
+            return;
+        }
+        let name_w = 132.0f32;
+        let amount_w = 110.0f32;
+        let pct_w = 58.0f32;
+        let bar_max = 300.0f32;
+        let painter = ui.painter().clone();
+        for s in &t.per_service {
+            let bp = cost::share_basis_points(s.monthly_cny, t.total_monthly_cny);
+            let ratio = bp as f32 / 10_000.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (nr, _) = ui.allocate_exact_size(Vec2::new(name_w, 24.0), Sense::hover());
+                painter.text(
+                    nr.left_center(),
+                    Align2::LEFT_CENTER,
+                    clip_text(&s.service, name_w, 12.5),
+                    f_bold(12.5),
+                    p.ink,
+                );
+                let bar_w = (ui.available_width() - amount_w - pct_w - 24.0).clamp(60.0, bar_max);
+                let (br, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
+                let br = Rect::from_min_size(
+                    Pos2::new(br.left(), nr.center().y - 5.0),
+                    Vec2::new(br.width(), 10.0),
+                );
+                painter.rect_filled(br, CornerRadius::same(5), p.track);
+                if ratio > 0.0 {
+                    let fw = (br.width() * ratio).max(3.0);
+                    painter.rect_filled(
+                        Rect::from_min_size(br.min, Vec2::new(fw, br.height())),
+                        CornerRadius::same(5),
+                        p.accent,
+                    );
+                }
+                let (ar, _) = ui.allocate_exact_size(Vec2::new(amount_w, 24.0), Sense::hover());
+                painter.text(
+                    ar.right_center(),
+                    Align2::RIGHT_CENTER,
+                    cost::fmt_cny(s.monthly_cny),
+                    f_bold(12.5),
+                    p.ink,
+                );
+                let (pr, _) = ui.allocate_exact_size(Vec2::new(pct_w, 24.0), Sense::hover());
+                painter.text(
+                    pr.right_center(),
+                    Align2::RIGHT_CENTER,
+                    format!("{:.1}%", ratio * 100.0),
+                    f_reg(12.0),
+                    p.sub,
+                );
+            });
+        }
+    }
+
+    /// 「逐条明细」表：名称 / 原价 / 币种 / 汇率 / 折合月均 / 折合年化 / 累计已花费。
+    fn cost_detail_table(&mut self, ui: &mut Ui, p: &Palette, t: &cost::Totals) {
+        section_title(ui, p, "逐条明细");
+        if t.items.is_empty() {
+            ui.label(rtxt("暂无订阅型记录", 12.0, p.muted));
+            return;
+        }
+        let avail = ui.available_width();
+        let gap = 12.0f32;
+        let w_price = 84.0f32;
+        let w_cur = 96.0f32;
+        let w_rate = 68.0f32;
+        let w_month = 96.0f32;
+        let w_annual = 104.0f32;
+        let w_spent = 104.0f32;
+        let fixed = w_price + w_cur + w_rate + w_month + w_annual + w_spent + gap * 6.0;
+        let w_name = (avail - fixed).max(120.0);
+        let widths = [w_name, w_price, w_cur, w_rate, w_month, w_annual, w_spent];
+        let header = [
+            "名称".to_string(),
+            "原价".to_string(),
+            "币种".to_string(),
+            "汇率".to_string(),
+            "折合月均".to_string(),
+            "折合年化".to_string(),
+            "累计已花费".to_string(),
+        ];
+        let all_right = vec![false, true, false, false, true, true, true];
+        let all_bold = vec![false, false, false, false, false, false, false];
+        table_row(ui, p, &header, &widths, &all_bold, &all_right, p.muted);
+        let line_rect = Rect::from_min_size(
+            Pos2::new(ui.min_rect().left(), ui.min_rect().bottom() + 2.0),
+            Vec2::new(avail, 1.0),
+        );
+        ui.painter().rect_filled(line_rect, 0.0, p.border);
+        ui.add_space(6.0);
+        for it in &t.items {
+            let cur = if it.currency.is_empty() {
+                "-".to_string()
+            } else if it.counted {
+                it.currency.clone()
+            } else {
+                format!("{}（{}）", it.currency, short_note(&it.note))
+            };
+            let price = if it.price_raw.trim().is_empty() {
+                "-".to_string()
+            } else {
+                it.price_raw.trim().to_string()
+            };
+            let rate = match it.rate_fixed {
+                Some(f) => cost::format_rate_fixed(f),
+                None => {
+                    if it.note.starts_with("缺汇率") || it.note.starts_with("缺币种") {
+                        "缺汇率".to_string()
+                    } else {
+                        "—".to_string()
+                    }
+                }
+            };
+            let m = it
+                .monthly_cny
+                .map(cost::fmt_cny)
+                .unwrap_or_else(|| "—".to_string());
+            let a = it
+                .annual_cny
+                .map(cost::fmt_cny)
+                .unwrap_or_else(|| "—".to_string());
+            let sp = it
+                .spent_cny
+                .map(cost::fmt_cny)
+                .unwrap_or_else(|| "—".to_string());
+            let name = format!("#{} {}", it.id, it.name);
+            let bold = vec![true, false, false, false, true, false, false];
+            table_row(
+                ui,
+                p,
+                &[
+                    clip_text(&name, w_name, 12.5),
+                    price,
+                    cur,
+                    rate,
+                    m,
+                    a,
+                    sp,
+                ],
+                &widths,
+                &bold,
+                &all_right,
+                p.ink,
+            );
+        }
+    }
+
+    /// 余额型单列区块：「按需充值 · 不计入月均」。
+    fn cost_balance_section(&mut self, ui: &mut Ui, p: &Palette, t: &cost::Totals) {
+        if t.balance_items.is_empty() {
+            return;
+        }
+        section_title(ui, p, "按需充值 · 不计入月均");
+        let painter = ui.painter().clone();
+        for b in &t.balance_items {
+            let bal = b
+                .balance
+                .as_deref()
+                .map(|v| format!("余额 ¥{}", v))
+                .unwrap_or_else(|| "余额 —".to_string());
+            let spent = b
+                .total_spent
+                .as_deref()
+                .map(|v| format!("累计消费 ¥{}", v))
+                .unwrap_or_else(|| "累计消费 —".to_string());
+            egui::Frame::new()
+                .fill(p.card)
+                .corner_radius(12)
+                .stroke(Stroke::new(1.0, p.border))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (nr, _) = ui.allocate_exact_size(Vec2::new(190.0, 22.0), Sense::hover());
+                        painter.text(
+                            nr.left_center(),
+                            Align2::LEFT_CENTER,
+                            clip_text(&b.name, 190.0, 13.0),
+                            f_bold(13.0),
+                            p.ink,
+                        );
+                        let (br, _) = ui.allocate_exact_size(Vec2::new(140.0, 22.0), Sense::hover());
+                        painter.text(
+                            br.left_center(),
+                            Align2::LEFT_CENTER,
+                            bal,
+                            f_bold(13.0),
+                            p.teal,
+                        );
+                        let (sr, _) = ui.allocate_exact_size(Vec2::new(160.0, 22.0), Sense::hover());
+                        painter.text(
+                            sr.left_center(),
+                            Align2::LEFT_CENTER,
+                            spent,
+                            f_reg(12.0),
+                            p.sub,
+                        );
+                        ui.label(rtxt("按需充值，不计入月均/年化", 11.5, p.muted));
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    }
+
+    /// 底部「汇率表」小节：列出各币种汇率 + 「编辑汇率」按钮（写 `rates.json`）。
+    fn cost_rates_section(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.label(btxt("汇率表", 15.0, p.ink));
+            ui.add_space(8.0);
+            ui.label(rtxt(
+                if self.rates_exists {
+                    format!("手动维护 · {}", cost::rates_path().display())
+                } else {
+                    format!("尚未创建 · 将写入 {}", cost::rates_path().display())
+                },
+                11.5,
+                p.muted,
+            ));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let first = self.rates.rates.keys().next().cloned();
+                let (c, r) = match &first {
+                    Some(c) => {
+                        let e = &self.rates.rates[c];
+                        (c.clone(), e.rate.clone())
+                    }
+                    None => (String::new(), String::new()),
+                };
+                if button(ui, "编辑汇率", BtnKind::Secondary, true) {
+                    self.rate_form = Some(RateForm::new(&c, &r, "2026-12-29", "manual"));
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if self.rates.rates.is_empty() {
+            egui::Frame::new()
+                .fill(p.chip_bg)
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.label(rtxt(
+                        "还没有维护汇率：CNY 为基准币种（汇率恒为 1:1），其它币种请点「编辑汇率」添加",
+                        12.0,
+                        p.sub,
+                    ));
+                });
+            return;
+        }
+        let painter = ui.painter().clone();
+        let w_code = 72.0f32;
+        let w_rate = 104.0f32;
+        let w_asof = 132.0f32;
+        let w_src = 110.0f32;
+        egui::Frame::new()
+            .fill(p.card)
+            .corner_radius(12)
+            .stroke(Stroke::new(1.0, p.border))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                for (i, (cur, r)) in self.rates.rates.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal(|ui| {
+                        let (cr, _) = ui.allocate_exact_size(Vec2::new(w_code, 22.0), Sense::hover());
+                        painter.text(
+                            cr.left_center(),
+                            Align2::LEFT_CENTER,
+                            cur.clone(),
+                            f_bold(12.5),
+                            p.ink,
+                        );
+                        let (rr, _) = ui.allocate_exact_size(Vec2::new(w_rate, 22.0), Sense::hover());
+                        painter.text(
+                            rr.left_center(),
+                            Align2::LEFT_CENTER,
+                            r.rate.clone(),
+                            f_reg(12.5),
+                            p.ink,
+                        );
+                        let (ar, _) = ui.allocate_exact_size(Vec2::new(w_asof, 22.0), Sense::hover());
+                        painter.text(
+                            ar.left_center(),
+                            Align2::LEFT_CENTER,
+                            if r.as_of.is_empty() { "—".to_string() } else { r.as_of.clone() },
+                            f_reg(12.5),
+                            p.sub,
+                        );
+                        let (sr, _) = ui.allocate_exact_size(Vec2::new(w_src, 22.0), Sense::hover());
+                        painter.text(
+                            sr.left_center(),
+                            Align2::LEFT_CENTER,
+                            if r.source.is_empty() { "—".to_string() } else { r.source.clone() },
+                            f_reg(12.5),
+                            p.sub,
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label(rtxt(
+                    "1 USD = 7.1000 CNY 表示 1 美元折合 7.1 元人民币；CNY 为基准币种，汇率恒为 1:1",
+                    11.5,
+                    p.muted,
+                ));
+            });
+    }
+
+    /// 汇率编辑弹窗（保存写 `<数据目录>\rates.json`）。
+    fn rate_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut form) = self.rate_form.take() else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let mut closed = false;
+        let modal = egui::Modal::new(egui::Id::unique("costcraft_rate_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(15, 20, 38, 150))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(16)
+                    .inner_margin(Margin::symmetric(26, 22))
+                    .shadow(modal_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.horizontal(|ui| {
+                    ui.label(btxt("编辑汇率", 19.0, p.ink));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if close_button(ui, p) {
+                            closed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(rtxt(
+                    "汇率手动维护（不联网取汇率）；CNY 为基准币种，汇率恒为 1:1，无需维护",
+                    12.0,
+                    p.sub,
+                ));
+                ui.add_space(16.0);
+                // 两列直接横排（不用 Grid，避免首帧列宽把输入框压窄）
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    field(ui, p, "币种 *", |ui| {
+                        text_input(ui, &mut form.currency, "如 USD", 168.0);
+                    });
+                    field(ui, p, "汇率 *", |ui| {
+                        text_input(ui, &mut form.rate, "如 7.1000", 168.0);
+                    });
+                });
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    field(ui, p, "生效日期", |ui| {
+                        text_input(ui, &mut form.as_of, "YYYY-MM-DD", 168.0);
+                    });
+                    field(ui, p, "来源", |ui| {
+                        text_input(ui, &mut form.source, "manual", 168.0);
+                    });
+                });
+                if !form.error.is_empty() {
+                    ui.add_space(14.0);
+                    egui::Frame::new()
+                        .fill(soft_of(p.red))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                                let painter = ui.painter().clone();
+                                painter.circle_filled(r.center(), 7.0, p.red);
+                                painter.text(r.center(), Align2::CENTER_CENTER, "!", f_bold(10.0), Color32::WHITE);
+                                ui.add_space(2.0);
+                                ui.label(rtxt(form.error.clone(), 12.5, p.red));
+                            });
+                        });
+                }
+                ui.add_space(18.0);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, "保存", BtnKind::Primary, true) {
+                        save = true;
+                    }
+                    ui.add_space(4.0);
+                    if button(ui, "取消", BtnKind::Secondary, true) {
+                        cancel = true;
+                    }
+                });
+            });
+        if modal.should_close() {
+            closed = true;
+        }
+        if save {
+            match self.apply_rate_form(&mut form) {
+                Ok(msg) => {
+                    self.set_toast(msg, true);
+                    self.rate_form = None;
+                }
+                Err(e) => {
+                    form.error = e;
+                    self.rate_form = Some(form);
+                }
+            }
+        } else if cancel || closed {
+            self.rate_form = None;
+        } else {
+            self.rate_form = Some(form);
+        }
+    }
+
+    /// 校验并保存汇率（写 `rates.json`），成功后刷新内存中的汇率表。
+    fn apply_rate_form(&mut self, form: &mut RateForm) -> Result<String, String> {
+        let cur = form.currency.trim().to_uppercase();
+        if !cost::is_currency_code(&cur) {
+            return Err("币种代码无效：应为 3 位大写字母（如 USD）".into());
+        }
+        if cur == cost::BASE_CURRENCY {
+            return Err("CNY 是基准币种，汇率恒为 1:1，无需维护".into());
+        }
+        let fixed = cost::parse_rate_fixed(&form.rate)?;
+        let as_of = form.as_of.trim().to_string();
+        if !as_of.is_empty() && !date::is_valid(&as_of) {
+            return Err("生效日期无效：应为 YYYY-MM-DD 且是真实日期".into());
+        }
+        let source = if form.source.trim().is_empty() {
+            "manual".to_string()
+        } else {
+            form.source.trim().to_string()
+        };
+        let mut t = self.rates.clone();
+        t.version = 1;
+        t.rates.insert(
+            cur.clone(),
+            cost::Rate {
+                rate: cost::format_rate_fixed(fixed),
+                as_of: if as_of.is_empty() {
+                    today()
+                } else {
+                    as_of
+                },
+                source: source.clone(),
+            },
+        );
+        let path = cost::save_rates(&t)?;
+        self.rates = t;
+        self.rates_exists = true;
+        Ok(format!(
+            "已保存 {} 汇率 = {}（→ {}）",
+            cur,
+            cost::format_rate_fixed(fixed),
+            path.display()
+        ))
     }
 
     /// 新增 / 编辑弹窗（Modal：遮罩 + 圆角 16 白卡 + 阴影，标签在上输入在下两列网格）。
@@ -1910,6 +2533,80 @@ fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) {
     );
 }
 
+/// 区块小标题（花费视图用）。
+fn section_title(ui: &mut Ui, p: &Palette, title: &str) {
+    ui.label(btxt(title, 15.0, p.ink));
+}
+
+/// 自绘表格行：等宽列 + 左/右对齐；`bold` 标记粗体列，`right` 标记右对齐列（金额右对齐便于小数点对齐）。
+fn table_row(
+    ui: &mut Ui,
+    p: &Palette,
+    cells: &[String],
+    widths: &[f32],
+    bold: &[bool],
+    right: &[bool],
+    base_col: Color32,
+) {
+    let painter = ui.painter().clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        for (i, c) in cells.iter().enumerate() {
+            let w = widths.get(i).copied().unwrap_or(80.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+            let is_bold = bold.get(i).copied().unwrap_or(false);
+            let font = if is_bold { f_bold(12.5) } else { f_reg(12.5) };
+            let col = if is_bold { p.ink } else { base_col };
+            // 注意：`painter.text` 的 pos 是「文字自身的锚点」，左对齐要用 rect.left_center()，
+            // 右对齐要用 rect.right_center()（用 rect.center() 会整体偏移半个单元格）
+            let (pos, align) = if right.get(i).copied().unwrap_or(false) {
+                (rect.right_center(), Align2::RIGHT_CENTER)
+            } else {
+                (rect.left_center(), Align2::LEFT_CENTER)
+            };
+            painter.text(pos, align, c.clone(), font, col);
+        }
+    });
+}
+
+/// 按像素宽度粗略截断文本（超出加 `…`），用于表格列。
+fn clip_text(s: &str, max_w: f32, font_size: f32) -> String {
+    let mut out = String::new();
+    let mut w = 0.0f32;
+    for ch in s.chars() {
+        let cw = if ch.is_ascii() {
+            font_size * 0.56
+        } else {
+            font_size * 1.0
+        };
+        if w + cw > max_w - font_size * 0.7 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+/// 说明文案短标签（表格里塞不下整句时用）。
+fn short_note(note: &str) -> String {
+    for (k, v) in [
+        ("缺汇率", "缺汇率"),
+        ("缺币种", "缺币种"),
+        ("缺价格", "缺价格"),
+        ("一次性", "一次性"),
+        ("按需充值", "按需充值"),
+        ("未设置周期", "无周期"),
+        ("无起始日", "无起始日"),
+    ] {
+        if note.starts_with(k) {
+            return v.to_string();
+        }
+    }
+    note.chars().take(6).collect()
+}
+
 // ---------------------------------------------------------------------------
 // eframe::App
 // ---------------------------------------------------------------------------
@@ -1985,17 +2682,23 @@ impl eframe::App for GuiApp {
             .show(ui, |ui| {
                 self.top_bar(ui, &p, &ctx);
                 ui.add_space(12.0);
-                self.kpi_row(ui, &p, total, expired, due_today, soon, normal, balance_n);
-                ui.add_space(12.0);
-                self.toolbar(ui, &p, &today_s, filtered.len());
-                ui.add_space(12.0);
-                self.list_area(ui, &p, &filtered, total);
+                if self.view == View::Cost {
+                    // M7 花费视图（订阅视图行为不变；切视图不丢筛选状态）
+                    self.cost_view(ui, &p, &today_s);
+                } else {
+                    self.kpi_row(ui, &p, total, expired, due_today, soon, normal, balance_n);
+                    ui.add_space(12.0);
+                    self.toolbar(ui, &p, &today_s, filtered.len());
+                    ui.add_space(12.0);
+                    self.list_area(ui, &p, &filtered, total);
+                }
             });
 
         // 浮层：右下角 Toast + 弹窗（Modal 自带遮罩并拦截背景点击）
         self.toast_overlay(&ctx, &p);
         self.form_modal(&ctx, &p);
         self.confirm_modal(&ctx, &p);
+        self.rate_modal(&ctx, &p);
     }
 }
 

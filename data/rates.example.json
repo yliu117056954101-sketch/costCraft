@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "rates": {
+    "PHP": {
+      "rate": "0.1280",
+      "as_of": "2026-12-29",
+      "source": "manual"
+    },
+    "USD": {
+      "rate": "7.1000",
+      "as_of": "2026-12-29",
+      "source": "manual"
+    }
+  }
+}

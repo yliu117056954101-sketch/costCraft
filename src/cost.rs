@@ -1,0 +1,1160 @@
+//! M7 花费计算：多币种统一折算成人民币（CNY）。
+//!
+//! 口径（老大 2026-12-29 定，本单默认）：
+//! - **基准币种 CNY**：所有金额先折算成人民币再汇总。
+//! - **汇率来源**：手动维护的汇率表 `<数据目录>\rates.json`（本单不联网取汇率，只留接口与说明）。
+//!   汇率用**定点字符串**（4 位小数，如 `"7.1000"`），内部转成放大 10000 倍的整数，**禁止 f64**。
+//! - **月均成本（折合 CNY）**：monthly = 原价；quarterly = 原价/3；yearly = 原价/12；
+//!   **once（一次性）与余额型（kind="balance"）不计入月均**（DeepSeek 余额按需充值，单列说明）。
+//! - **年化（折合 CNY）** = 月均 × 12。
+//! - **累计已花费（折合 CNY）· 保守口径**：从 `start`（无 start 则用 `created_at`，都无则不算）到今天
+//!   之间**已完成的整周期数 × 原价 × 汇率**；当前未走完的周期不计；已取消自动续费（`auto_renew=false`）
+//!   的记录到 `expire` 为止（expire 已过则按 expire 截断计算）。年费先折月均再乘周期数。
+//! - **金额精度**：全程整数最小单位（分）运算，中间值 `i128`；展示层才四舍五入到分；明细之和 = 总额。
+//! - **缺汇率**：某条记录的原币种没有汇率时，该条显示「缺汇率 XXX」并**排除出汇总**，
+//!   同时在汇总行明确提示缺哪几种币种；**不允许按 1:1 蒙混**。
+
+use crate::date;
+use crate::model::{Cycle, Subscription};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// 基准币种（所有金额统一折算到此币种）。
+pub const BASE_CURRENCY: &str = "CNY";
+/// 汇率定点放大倍数（4 位小数：`7.1000` → `71000`）。
+pub const RATE_UNIT: i64 = 10_000;
+/// 金额单位：**分**（基准币种的最小单位）。中间运算用 `i128`。
+pub type Cents = i128;
+
+/// 一条汇率记录（`rates.json` 里 `rates` 对象的值）。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Rate {
+    /// 定点汇率字符串（4 位小数，如 `"7.1000"`）。
+    pub rate: String,
+    /// 生效日期 `YYYY-MM-DD`（可空）。
+    #[serde(default)]
+    pub as_of: String,
+    /// 来源标记（`manual` / 其它；本单只支持手动维护）。
+    #[serde(default)]
+    pub source: String,
+}
+
+impl Rate {
+    /// 定点汇率字符串 → 放大 10000 倍的整数（`"7.1000"` → `71000`）。
+    pub fn fixed(&self) -> Result<i64, String> {
+        parse_rate_fixed(&self.rate)
+    }
+}
+
+/// 汇率表（`<数据目录>\rates.json`）。
+///
+/// ```json
+/// {"version":1,"rates":{"USD":{"rate":"7.1000","as_of":"2026-12-29","source":"manual"}}}
+/// ```
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RateTable {
+    #[serde(default = "default_rate_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub rates: BTreeMap<String, Rate>,
+}
+
+fn default_rate_version() -> u32 {
+    1
+}
+
+impl Default for RateTable {
+    fn default() -> Self {
+        RateTable {
+            version: default_rate_version(),
+            rates: BTreeMap::new(),
+        }
+    }
+}
+
+impl RateTable {
+    /// 取某币种的定点汇率（放大 10000 倍）。
+    /// - 基准币种 CNY 恒为 `1.0000`（`RATE_UNIT`），**不需要**在表里维护；
+    /// - 其它币种必须在表里有条目，且值能解析为定点数；缺失或非法 → `None`（**不按 1:1 蒙混**）。
+    pub fn fixed_rate(&self, currency: &str) -> Option<i64> {
+        let cur = currency.trim().to_uppercase();
+        if cur.is_empty() {
+            return None;
+        }
+        if cur == BASE_CURRENCY {
+            return Some(RATE_UNIT);
+        }
+        self.rates.get(&cur).and_then(|r| r.fixed().ok())
+    }
+
+    /// 升序列出币种代码。
+    pub fn currencies(&self) -> Vec<String> {
+        self.rates.keys().cloned().collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 解析：价格 / 汇率（全程整数，不用 f64）
+// ---------------------------------------------------------------------------
+
+/// 价格字符串 → **分**（`i64`）。
+/// - 允许千分位逗号、货币符号与空格（`"$1,234.56"` → `123456`）；
+/// - 超过 2 位小数按四舍五入截到分；
+/// - 非法 / 负数 → `None`。
+pub fn parse_price_cents(raw: &str) -> Option<i64> {
+    let s: String = raw
+        .trim()
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                ',' | ' ' | '\u{a0}' | '\t' | '¥' | '$' | '￥' | '€' | '£' | '₱' | '₩'
+            )
+        })
+        .collect();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, s),
+    };
+    let mut it = s.splitn(2, '.');
+    let int_part = it.next().unwrap_or("");
+    let frac_part = it.next().unwrap_or("");
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if !frac_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let int_v: i64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    let digits: Vec<char> = frac_part.chars().collect();
+    let mut frac: i64 = 0;
+    for (i, c) in digits.iter().take(2).enumerate() {
+        frac += c.to_digit(10)? as i64 * 10i64.pow((1 - i) as u32);
+    }
+    if digits.len() > 2 && digits[2].to_digit(10).unwrap_or(0) >= 5 {
+        frac += 1;
+    }
+    let total = int_v.checked_mul(100)?.checked_add(frac)?;
+    if neg {
+        Some(-total)
+    } else {
+        Some(total)
+    }
+}
+
+/// 定点汇率字符串 → 放大 10000 倍的整数（`"7.1000"` → `71000`；`"0.5"` → `5000`；`"1"` → `10000`）。
+/// - 必须是正数、最多 4 位小数；非法 → `Err`（**不静默当 1**）。
+pub fn parse_rate_fixed(raw: &str) -> Result<i64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("汇率值不能为空".into());
+    }
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, s.to_string()),
+    };
+    let mut it = s.splitn(2, '.');
+    let int_part = it.next().unwrap_or("");
+    let frac_part = it.next().unwrap_or("");
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(format!("汇率值不是数字: {}", raw));
+    }
+    if !int_part.chars().all(|c| c.is_ascii_digit())
+        || !frac_part.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(format!("汇率值不是数字: {}", raw));
+    }
+    if frac_part.len() > 4 {
+        return Err(format!("汇率最多 4 位小数: {}", raw));
+    }
+    let int_v: i64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part
+            .parse()
+            .map_err(|_| format!("汇率值过大: {}", raw))?
+    };
+    let mut fixed = int_v.checked_mul(RATE_UNIT).ok_or("汇率值过大")?;
+    let mut scale = RATE_UNIT;
+    for c in frac_part.chars() {
+        scale /= 10;
+        fixed += c.to_digit(10).unwrap_or(0) as i64 * scale;
+    }
+    if fixed <= 0 {
+        return Err(format!("汇率必须大于 0: {}", raw));
+    }
+    if neg {
+        return Err(format!("汇率必须大于 0: {}", raw));
+    }
+    Ok(fixed)
+}
+
+/// 定点整数 → 4 位小数字符串（`71000` → `"7.1000"`）。
+pub fn format_rate_fixed(fixed: i64) -> String {
+    let neg = fixed < 0;
+    let a = fixed.unsigned_abs();
+    let yuan = a / RATE_UNIT as u64;
+    let frac = a % RATE_UNIT as u64;
+    let s = format!("{}.{:04}", yuan, frac);
+    if neg {
+        format!("-{}", s)
+    } else {
+        s
+    }
+}
+
+/// 四舍五入除法（分母为正时 `round half up`；负数按绝对值对称处理）。
+pub fn round_div_half_up(num: Cents, den: Cents) -> Cents {
+    if den == 0 {
+        return 0;
+    }
+    let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
+    let sign = if num < 0 { -1 } else { 1 };
+    let a = num.abs();
+    sign * ((a + den / 2) / den)
+}
+
+/// 原价（分）× 定点汇率 → 人民币（分）。
+/// `price_cents`（1e-2）× `rate_fixed`（1e-4）= 1e-6 CNY，除以 1e4 回到分并四舍五入。
+pub fn convert_cents(price_cents: i64, rate_fixed: i64) -> Cents {
+    let prod = (price_cents as Cents) * (rate_fixed as Cents);
+    round_div_half_up(prod, RATE_UNIT as Cents)
+}
+
+// ---------------------------------------------------------------------------
+// 金额展示（分 → 文本）
+// ---------------------------------------------------------------------------
+
+fn with_thousands(n: u128) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
+}
+
+/// 分 → `¥1,234.56`（带千分位）。
+pub fn fmt_cny(cents: Cents) -> String {
+    let neg = cents < 0;
+    let a = cents.unsigned_abs();
+    let yuan = a / 100;
+    let cent = (a % 100) as u32;
+    let s = format!("{}.{:02}", with_thousands(yuan), cent);
+    if neg {
+        format!("-¥{}", s)
+    } else {
+        format!("¥{}", s)
+    }
+}
+
+/// 分 → `1,234.56`（不带货币符号）。
+pub fn fmt_amount(cents: Cents) -> String {
+    let neg = cents < 0;
+    let a = cents.unsigned_abs();
+    let s = format!("{}.{:02}", with_thousands(a / 100), (a % 100) as u32);
+    if neg {
+        format!("-{}", s)
+    } else {
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 汇率表读写
+// ---------------------------------------------------------------------------
+
+/// 汇率表候选目录（与 `subscriptions.json` 同目录规则：`COSTCRAFT_DATA_DIR` 覆盖 → `%APPDATA%` → `%LOCALAPPDATA%` → exe 旁）。
+pub fn rates_candidates() -> Vec<PathBuf> {
+    crate::model::data_dir_candidates()
+}
+
+/// 汇率表路径：候选目录里已存在的 `rates.json`（取 mtime 最新）优先，否则用首选候选目录。
+pub fn rates_path() -> PathBuf {
+    let cands = rates_candidates();
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    for dir in &cands {
+        let p = dir.join("rates.json");
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let newer = match &best {
+            Some((_, t)) => mtime > *t,
+            None => true,
+        };
+        if newer {
+            best = Some((p, mtime));
+        }
+    }
+    match best {
+        Some((p, _)) => p,
+        None => cands
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("costCraft-data"))
+            .join("rates.json"),
+    }
+}
+
+/// 校验汇率表内容（币种代码、汇率值、版本）。任一项不合法 → `Err`（**不静默当 1**）。
+pub fn validate_table(t: &RateTable) -> Result<(), String> {
+    if t.version != 1 {
+        return Err(format!(
+            "汇率表版本不支持: {}（当前支持 1）",
+            t.version
+        ));
+    }
+    for (cur, r) in &t.rates {
+        if !is_currency_code(cur) {
+            return Err(format!("币种代码无效: {}（应为 3 位大写字母）", cur));
+        }
+        if let Err(e) = r.fixed() {
+            return Err(format!("{} 的汇率值无效: {}", cur, e));
+        }
+    }
+    Ok(())
+}
+
+/// 币种代码校验：3 位大写字母。
+pub fn is_currency_code(cur: &str) -> bool {
+    cur.len() == 3 && cur.chars().all(|c| c.is_ascii_uppercase())
+}
+
+/// 读取汇率表（指定路径）。文件不存在 → `Ok(None)`；文件坏了 → `Err`（带原因）。
+pub fn load_rates_from(path: &Path) -> Result<Option<RateTable>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
+    if text.trim().is_empty() {
+        return Ok(Some(RateTable::default()));
+    }
+    let t: RateTable =
+        serde_json::from_str(&text).map_err(|e| format!("解析 {} 失败: {}", path.display(), e))?;
+    validate_table(&t).map_err(|e| format!("{} 内容无效: {}", path.display(), e))?;
+    Ok(Some(t))
+}
+
+/// 读取汇率表（数据目录候选里 mtime 最新的一份）。都不存在 → `Ok(None)`。
+pub fn load_rates() -> Result<Option<RateTable>, String> {
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    for dir in rates_candidates() {
+        let p = dir.join("rates.json");
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let newer = match &best {
+            Some((_, t)) => mtime > *t,
+            None => true,
+        };
+        if newer {
+            best = Some((p, mtime));
+        }
+    }
+    match best {
+        Some((p, _)) => load_rates_from(&p),
+        None => Ok(None),
+    }
+}
+
+/// 写汇率表到指定路径（原子写：临时文件 + rename）。
+pub fn save_rates_to(path: &Path, t: &RateTable) -> Result<(), String> {
+    validate_table(t)?;
+    let text = serde_json::to_string_pretty(t).map_err(|e| format!("序列化汇率表失败: {}", e))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建数据目录失败 {}: {}", dir.display(), e))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text.as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换 {} 失败: {}", path.display(), e)
+    })?;
+    Ok(())
+}
+
+/// 写汇率表（按候选目录顺序尝试，第一个成功的返回实际写入路径）。
+pub fn save_rates(t: &RateTable) -> Result<PathBuf, String> {
+    validate_table(t)?;
+    let cands = rates_candidates();
+    let mut last_err: Option<String> = None;
+    for dir in &cands {
+        let p = dir.join("rates.json");
+        match save_rates_to(&p, t) {
+            Ok(()) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "没有可写的数据目录".to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 花费计算（纯函数，便于单测）
+// ---------------------------------------------------------------------------
+
+/// 一条记录的花费明细。
+#[derive(Clone, Debug)]
+pub struct ItemCost {
+    pub id: String,
+    pub name: String,
+    /// 服务商（空则回落用名称）。
+    pub service: String,
+    /// 币种（大写；空表示未填）。
+    pub currency: String,
+    /// 原价原文（仅展示）。
+    pub price_raw: String,
+    /// 原价（分）。
+    pub price_cents: Option<i64>,
+    pub cycle: Option<Cycle>,
+    /// 定点汇率（放大 10000 倍）；`None` = 缺汇率。
+    pub rate_fixed: Option<i64>,
+    /// 折合月均（分）。
+    pub monthly_cny: Option<Cents>,
+    /// 折合年化（分）= 月均 × 12。
+    pub annual_cny: Option<Cents>,
+    /// 累计已花费（分）· 保守口径。
+    pub spent_cny: Option<Cents>,
+    /// 已完成的整周期数。
+    pub cycles_done: i64,
+    /// 是否余额型（按需充值，不计入月均）。
+    pub is_balance: bool,
+    /// 余额型：当前余额（原文）。
+    pub balance: Option<String>,
+    /// 余额型：累计消费（原文）。
+    pub total_spent: Option<String>,
+    /// 是否计入汇总（缺价格 / 缺汇率 / 一次性 / 余额型 → 否）。
+    pub counted: bool,
+    /// 说明（CLI / GUI 展示用）。
+    pub note: String,
+}
+
+/// 按币种汇总。
+#[derive(Clone, Debug, Default)]
+pub struct CurrencyTotal {
+    pub currency: String,
+    pub count: usize,
+    /// 原币原价合计（分）。
+    pub original_cents: i128,
+    pub monthly_cny: Cents,
+    pub annual_cny: Cents,
+    pub spent_cny: Cents,
+}
+
+/// 按服务汇总（占比按折合月均）。
+#[derive(Clone, Debug, Default)]
+pub struct ServiceTotal {
+    pub service: String,
+    pub monthly_cny: Cents,
+    pub count: usize,
+}
+
+/// 汇总结果。
+#[derive(Clone, Debug, Default)]
+pub struct Totals {
+    pub total_monthly_cny: Cents,
+    pub total_annual_cny: Cents,
+    pub total_spent_cny: Cents,
+    /// 缺汇率的币种（去重、升序）。
+    pub missing_currencies: Vec<String>,
+    /// 因缺汇率被排除的记录条数。
+    pub missing_records: usize,
+    /// 缺价格而未计入的条数。
+    pub missing_price_count: usize,
+    /// 计入汇总的条数。
+    pub counted_count: usize,
+    pub per_currency: Vec<CurrencyTotal>,
+    pub per_service: Vec<ServiceTotal>,
+    /// 订阅型明细（含未计入的）。
+    pub items: Vec<ItemCost>,
+    /// 余额型明细（单列，不计入月均）。
+    pub balance_items: Vec<ItemCost>,
+}
+
+/// 记录的有效起始日：`start`（无则 `created_at`），都没有 → `None`。
+pub fn effective_start(sub: &Subscription) -> Option<String> {
+    let s = sub.start.trim();
+    if !s.is_empty() && date::is_valid(s) {
+        return Some(s.to_string());
+    }
+    let c = sub.created_at.trim();
+    if !c.is_empty() && date::is_valid(c) {
+        return Some(c.to_string());
+    }
+    None
+}
+
+/// 累计口径的截止日：默认今天；**已取消自动续费**（`auto_renew=false`）且 `expire` 已过 → 截断到 `expire`。
+pub fn effective_end(sub: &Subscription, today: &str) -> String {
+    if !sub.auto_renew {
+        let e = sub.expire.trim();
+        if !e.is_empty() && date::is_valid(e) {
+            // `date::diff(today, e)` = e - today：负数表示 expire 已过 → 截断到 expire
+            if let Some(d) = date::diff(today, e) {
+                if d < 0 {
+                    return e.to_string();
+                }
+            }
+        }
+    }
+    today.to_string()
+}
+
+/// 已完成的整周期数：从 `base` 起按周期月数逐期推进（`date::add_months` 锚定 `base` 的日号），
+/// 数出**到期日 ≤ end** 的周期数；当前未走完的周期不计。
+pub fn completed_cycles(base: &str, months: i64, end: &str) -> i64 {
+    if months <= 0 || !date::is_valid(base) || !date::is_valid(end) {
+        return 0;
+    }
+    let mut count = 0i64;
+    // 上限 1200 期（100 年），防止异常数据导致死循环
+    for k in 1..=1200i64 {
+        let Some(boundary) = date::add_months(base, k * months, None) else {
+            break;
+        };
+        if boundary.as_str() <= end {
+            count = k;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// 月均成本（折合 CNY，分）。
+/// `None` = 不计入月均（余额型 / 一次性 / 无周期 / 缺价格 / 缺汇率）。
+/// 单条记录的公开纯函数（CLI / 桌面端走 `totals()` 批量口径；此处供单测与外部调用）。
+#[allow(dead_code)]
+pub fn monthly_cny(sub: &Subscription, rates: &RateTable) -> Option<Cents> {
+    if sub.is_balance() {
+        return None;
+    }
+    let months = sub.cycle?.months()?;
+    let price = parse_price_cents(sub.price.as_deref()?)?;
+    let rate = rates.fixed_rate(&sub.currency)?;
+    let cny = convert_cents(price, rate);
+    Some(if months == 1 {
+        cny
+    } else {
+        round_div_half_up(cny, months as Cents)
+    })
+}
+
+/// 年化成本（折合 CNY，分）= 月均 × 12。
+#[allow(dead_code)]
+pub fn annual_cny(sub: &Subscription, rates: &RateTable) -> Option<Cents> {
+    monthly_cny(sub, rates).map(|m| m * 12)
+}
+
+/// 累计已花费（折合 CNY，分）· 保守口径。
+/// `None` = 不可计（余额型 / 一次性 / 无周期 / 缺价格 / 缺汇率 / 无起始日）。
+#[allow(dead_code)]
+pub fn spent_cny(sub: &Subscription, today: &str, rates: &RateTable) -> Option<Cents> {
+    spent_detail(sub, today, rates).map(|(_, v)| v)
+}
+
+/// 累计已花费 + 已完成周期数。
+pub fn spent_detail(sub: &Subscription, today: &str, rates: &RateTable) -> Option<(i64, Cents)> {
+    if sub.is_balance() {
+        return None;
+    }
+    let months = sub.cycle?.months()?;
+    let base = effective_start(sub)?;
+    let price = parse_price_cents(sub.price.as_deref()?)?;
+    let rate = rates.fixed_rate(&sub.currency)?;
+    let cny = convert_cents(price, rate);
+    let end = effective_end(sub, today);
+    let cycles = completed_cycles(&base, months, &end);
+    Some((cycles, cny * cycles as Cents))
+}
+
+/// 单条记录的花费分析（不汇总）。
+pub fn analyze(sub: &Subscription, rates: &RateTable, today: &str) -> ItemCost {
+    let currency = sub.currency.trim().to_uppercase();
+    let price_raw = sub.price.clone().unwrap_or_default();
+    let mut item = ItemCost {
+        id: sub.id.clone(),
+        name: sub.name.clone(),
+        service: if sub.service.trim().is_empty() {
+            sub.name.clone()
+        } else {
+            sub.service.clone()
+        },
+        currency: currency.clone(),
+        price_raw: price_raw.clone(),
+        price_cents: parse_price_cents(&price_raw),
+        cycle: sub.cycle,
+        rate_fixed: rates.fixed_rate(&currency),
+        monthly_cny: None,
+        annual_cny: None,
+        spent_cny: None,
+        cycles_done: 0,
+        is_balance: sub.is_balance(),
+        balance: sub.balance.clone(),
+        total_spent: sub.total_spent.clone(),
+        counted: false,
+        note: String::new(),
+    };
+    if item.is_balance {
+        item.note = "按需充值，不计入月均".into();
+        return item;
+    }
+    if sub.cycle == Some(Cycle::Once) {
+        item.note = "一次性，不计入月均与累计".into();
+        return item;
+    }
+    let Some(cycle) = sub.cycle else {
+        item.note = "未设置周期，不计入月均".into();
+        return item;
+    };
+    if item.price_cents.is_none() {
+        item.note = "缺价格，未计入汇总".into();
+        return item;
+    }
+    if item.rate_fixed.is_none() {
+        item.note = if currency.is_empty() {
+            "缺币种（未填币种），未计入汇总".into()
+        } else {
+            format!("缺汇率 {}，未计入汇总", currency)
+        };
+        return item;
+    }
+    let months = cycle.months().unwrap_or(1);
+    let cny = convert_cents(item.price_cents.unwrap_or(0), item.rate_fixed.unwrap_or(RATE_UNIT));
+    let monthly = if months == 1 {
+        cny
+    } else {
+        round_div_half_up(cny, months as Cents)
+    };
+    item.monthly_cny = Some(monthly);
+    item.annual_cny = Some(monthly * 12);
+    match spent_detail(sub, today, rates) {
+        Some((cycles, spent)) => {
+            item.cycles_done = cycles;
+            item.spent_cny = Some(spent);
+            if cycles == 0 {
+                item.note = "未走完首个周期，累计按 0 计".into();
+            }
+        }
+        None => {
+            item.note = "无起始日（start / created_at 均缺），累计不计".into();
+        }
+    }
+    item.counted = true;
+    item
+}
+
+/// 汇总全部记录：总月均 / 总年化 / 累计已花费 + 按币种 / 按服务明细 + 缺汇率提示。
+/// 缺汇率的记录**排除出汇总**并记入 `missing_currencies`。
+pub fn totals(subs: &[Subscription], rates: &RateTable, today: &str) -> Totals {
+    let mut t = Totals::default();
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let mut cur_map: BTreeMap<String, CurrencyTotal> = BTreeMap::new();
+    let mut svc_map: BTreeMap<String, ServiceTotal> = BTreeMap::new();
+
+    for sub in subs {
+        let item = analyze(sub, rates, today);
+        if item.is_balance {
+            t.balance_items.push(item);
+            continue;
+        }
+        let is_once = item.cycle == Some(Cycle::Once);
+        if !item.counted && !is_once {
+            // 缺价格 / 缺汇率 / 无周期 → 排除出汇总并记原因
+            if item.note.starts_with("缺价格") {
+                t.missing_price_count += 1;
+            }
+            if item.note.starts_with("缺汇率") || item.note.starts_with("缺币种") {
+                let cur = if item.currency.is_empty() {
+                    "（未填币种）".to_string()
+                } else {
+                    item.currency.clone()
+                };
+                missing.insert(cur);
+                t.missing_records += 1;
+            }
+        }
+        if item.counted {
+            t.counted_count += 1;
+            let monthly = item.monthly_cny.unwrap_or(0);
+            let annual = item.annual_cny.unwrap_or(0);
+            let spent = item.spent_cny.unwrap_or(0);
+            t.total_monthly_cny += monthly;
+            t.total_annual_cny += annual;
+            t.total_spent_cny += spent;
+
+            let ct = cur_map
+                .entry(item.currency.clone())
+                .or_insert_with(|| CurrencyTotal {
+                    currency: item.currency.clone(),
+                    ..Default::default()
+                });
+            ct.count += 1;
+            ct.original_cents += item.price_cents.unwrap_or(0) as i128;
+            ct.monthly_cny += monthly;
+            ct.annual_cny += annual;
+            ct.spent_cny += spent;
+
+            let st = svc_map
+                .entry(item.service.clone())
+                .or_insert_with(|| ServiceTotal {
+                    service: item.service.clone(),
+                    ..Default::default()
+                });
+            st.count += 1;
+            st.monthly_cny += monthly;
+        }
+        t.items.push(item);
+    }
+
+    t.missing_currencies = missing.into_iter().collect();
+    t.per_currency = cur_map.into_values().collect();
+    let mut svc: Vec<ServiceTotal> = svc_map.into_values().collect();
+    // 占比按折合月均降序（总额为 0 时按名称排序）
+    if t.total_monthly_cny > 0 {
+        svc.sort_by(|a, b| b.monthly_cny.cmp(&a.monthly_cny).then(a.service.cmp(&b.service)));
+    } else {
+        svc.sort_by(|a, b| a.service.cmp(&b.service));
+    }
+    t.per_service = svc;
+    t
+}
+
+/// 服务占比（万分比，整数运算；总额为 0 → 0）。
+pub fn share_basis_points(part: Cents, total: Cents) -> u32 {
+    if total <= 0 {
+        return 0;
+    }
+    let v = (part as i128) * 10_000 / total;
+    v.clamp(0, 10_000) as u32
+}
+
+/// 近 N 个月的折合支出（按周期推算：周期边界落在哪个月就记在哪个月）。
+/// 返回 `[(YYYY-MM, 金额分)]`，从早到晚。
+pub fn monthly_breakdown(
+    subs: &[Subscription],
+    rates: &RateTable,
+    today: &str,
+    months_back: usize,
+) -> Vec<(String, Cents)> {
+    // 生成最近 N 个月（含今天所在月）的 YYYY-MM 列表
+    let mut months: Vec<String> = Vec::new();
+    let (y, m, _) = date::parse(today).unwrap_or((2026, 1, 1));
+    for k in (0..months_back.max(1)).rev() {
+        let total_m = y as i64 * 12 + (m as i64 - 1) - k as i64;
+        let ny = total_m.div_euclid(12);
+        let nm = total_m.rem_euclid(12) + 1;
+        months.push(format!("{:04}-{:02}", ny, nm));
+    }
+    let mut out: BTreeMap<String, Cents> = months.iter().map(|k| (k.clone(), 0)).collect();
+
+    for sub in subs {
+        if sub.is_balance() {
+            continue;
+        }
+        let Some(months_per_cycle) = sub.cycle.and_then(|c| c.months()) else {
+            continue;
+        };
+        let Some(base) = effective_start(sub) else {
+            continue;
+        };
+        let Some(price) = parse_price_cents(sub.price.as_deref().unwrap_or("")) else {
+            continue;
+        };
+        let Some(rate) = rates.fixed_rate(&sub.currency) else {
+            continue;
+        };
+        let cny = convert_cents(price, rate);
+        let end = effective_end(sub, today);
+        // 逐期推进，边界落在窗口内就计入该月
+        for k in 1..=1200i64 {
+            let Some(boundary) = date::add_months(&base, k * months_per_cycle, None) else {
+                break;
+            };
+            if boundary.as_str() > end.as_str() {
+                break;
+            }
+            let key = &boundary[..7];
+            if let Some(v) = out.get_mut(key) {
+                *v += cny;
+            }
+        }
+    }
+    months
+        .into_iter()
+        .map(|k| {
+            let v = out.get(&k).copied().unwrap_or(0);
+            (k, v)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(
+        name: &str,
+        price: Option<&str>,
+        currency: &str,
+        cycle: Option<Cycle>,
+        start: &str,
+        expire: &str,
+        auto_renew: bool,
+    ) -> Subscription {
+        Subscription {
+            id: "1".into(),
+            name: name.into(),
+            service: "Svc".into(),
+            source: String::new(),
+            kind: String::new(),
+            balance: None,
+            total_spent: None,
+            plan: String::new(),
+            price: price.map(|s| s.to_string()),
+            currency: currency.into(),
+            cycle,
+            start: start.into(),
+            expire: expire.into(),
+            anchor_day: None,
+            auto_renew,
+            note: String::new(),
+            created_at: start.into(),
+            updated_at: start.into(),
+            history: Vec::new(),
+        }
+    }
+
+    fn balance_sub(name: &str, cur: &str, balance: &str, spent: &str) -> Subscription {
+        let mut s = sub(name, None, cur, None, "", "", false);
+        s.kind = "balance".into();
+        s.balance = Some(balance.into());
+        s.total_spent = Some(spent.into());
+        s
+    }
+
+    fn table(pairs: &[(&str, &str)]) -> RateTable {
+        let mut t = RateTable::default();
+        for (c, r) in pairs {
+            t.rates.insert(
+                c.to_string(),
+                Rate {
+                    rate: r.to_string(),
+                    as_of: "2026-12-29".into(),
+                    source: "manual".into(),
+                },
+            );
+        }
+        t
+    }
+
+    // ---------------- 定点解析 ----------------
+
+    #[test]
+    fn parse_rate_fixed_values() {
+        assert_eq!(parse_rate_fixed("7.1000").unwrap(), 71_000);
+        assert_eq!(parse_rate_fixed("7.1").unwrap(), 71_000);
+        assert_eq!(parse_rate_fixed("0.5").unwrap(), 5_000);
+        assert_eq!(parse_rate_fixed("1").unwrap(), 10_000);
+        assert_eq!(parse_rate_fixed(" 12.3456 ").unwrap(), 123_456);
+        assert_eq!(format_rate_fixed(71_000), "7.1000");
+        assert_eq!(format_rate_fixed(5_000), "0.5000");
+        assert_eq!(format_rate_fixed(10_000), "1.0000");
+    }
+
+    #[test]
+    fn parse_rate_fixed_rejects_bad_values() {
+        assert!(parse_rate_fixed("").is_err());
+        assert!(parse_rate_fixed("abc").is_err());
+        assert!(parse_rate_fixed("0").is_err());
+        assert!(parse_rate_fixed("-1.5").is_err());
+        assert!(parse_rate_fixed("1.23456").is_err(), "超过 4 位小数应报错");
+    }
+
+    #[test]
+    fn parse_price_cents_handles_thousands_and_rounding() {
+        assert_eq!(parse_price_cents("20.00"), Some(2000));
+        assert_eq!(parse_price_cents("1,234.56"), Some(123_456));
+        assert_eq!(parse_price_cents("$1,234.56"), Some(123_456));
+        assert_eq!(parse_price_cents("982.14"), Some(98_214));
+        assert_eq!(parse_price_cents("0.005"), Some(1)); // 四舍五入到分
+        assert_eq!(parse_price_cents("0.004"), Some(0));
+        assert_eq!(parse_price_cents("12"), Some(1200));
+        assert_eq!(parse_price_cents("abc"), None);
+        assert_eq!(parse_price_cents(""), None);
+        assert_eq!(parse_price_cents("-5.00"), Some(-500));
+    }
+
+    #[test]
+    fn convert_and_round_to_cent() {
+        // USD 20 @ 7.1 → ¥142.00
+        assert_eq!(convert_cents(2000, 71_000), 14_200);
+        // USD 19.99 @ 7.1 → 141.929 → 141.93
+        assert_eq!(convert_cents(1999, 71_000), 14_193);
+        // 0.5 汇率：USD 100 → ¥50.00
+        assert_eq!(convert_cents(10_000, 5_000), 5_000);
+        assert_eq!(round_div_half_up(10_000, 3), 3_333);
+        assert_eq!(round_div_half_up(10_000, 12), 833);
+    }
+
+    // ---------------- 周期折算 ----------------
+
+    #[test]
+    fn monthly_by_cycle() {
+        let t = table(&[("USD", "7.1000")]);
+        let m = sub("m", Some("20.00"), "USD", Some(Cycle::Monthly), "", "", true);
+        assert_eq!(monthly_cny(&m, &t), Some(14_200));
+        let q = sub("q", Some("90.00"), "USD", Some(Cycle::Quarterly), "", "", true);
+        // 90 USD → 639.00 CNY / 3 = 213.00
+        assert_eq!(monthly_cny(&q, &t), Some(21_300));
+        let y = sub("y", Some("1200.00"), "CNY", Some(Cycle::Yearly), "", "", true);
+        // 1200 CNY / 12 = 100
+        assert_eq!(monthly_cny(&y, &t), Some(10_000));
+        // 年化 = 月均 × 12
+        assert_eq!(annual_cny(&y, &t), Some(120_000));
+        assert_eq!(annual_cny(&m, &t), Some(14_200 * 12));
+    }
+
+    #[test]
+    fn once_and_balance_excluded_from_monthly() {
+        let t = table(&[("USD", "7.1000")]);
+        let once = sub("once", Some("50.00"), "USD", Some(Cycle::Once), "", "", true);
+        assert_eq!(monthly_cny(&once, &t), None);
+        assert_eq!(annual_cny(&once, &t), None);
+        assert_eq!(spent_cny(&once, "2027-06-01", &t), None);
+        let bal = balance_sub("DeepSeek 余额", "CNY", "88.66", "321.45");
+        assert_eq!(monthly_cny(&bal, &t), None);
+        assert_eq!(annual_cny(&bal, &t), None);
+        assert_eq!(spent_cny(&bal, "2027-06-01", &t), None);
+        // 余额型在汇总里单列，不进总额
+        let totals = totals(&[bal], &t, "2026-12-29");
+        assert_eq!(totals.total_monthly_cny, 0);
+        assert_eq!(totals.balance_items.len(), 1);
+        assert_eq!(totals.items.len(), 0);
+    }
+
+    // ---------------- 缺汇率 ----------------
+
+    #[test]
+    fn missing_rate_excluded_and_reported() {
+        let t = table(&[("USD", "7.1000")]);
+        let usd = sub("usd", Some("20.00"), "USD", Some(Cycle::Monthly), "", "", true);
+        let php = sub("php", Some("500.00"), "PHP", Some(Cycle::Monthly), "", "", true);
+        let totals = totals(&[usd, php], &t, "2026-12-29");
+        assert_eq!(totals.total_monthly_cny, 14_200);
+        assert_eq!(totals.missing_currencies, vec!["PHP".to_string()]);
+        assert_eq!(totals.counted_count, 1);
+        let php_item = totals.items.iter().find(|i| i.currency == "PHP").unwrap();
+        assert!(!php_item.counted);
+        assert!(php_item.note.contains("缺汇率 PHP"));
+        // 汇总仍然成立（不含缺汇率那条）
+        assert_eq!(totals.per_currency.len(), 1);
+        assert_eq!(totals.per_currency[0].currency, "USD");
+    }
+
+    #[test]
+    fn base_currency_cny_needs_no_rate_entry() {
+        let t = RateTable::default();
+        let cny = sub("cny", Some("100.00"), "CNY", Some(Cycle::Monthly), "", "", true);
+        assert_eq!(monthly_cny(&cny, &t), Some(10_000));
+        // 空币种 → 缺币种，排除出汇总
+        let none = sub("none", Some("100.00"), "", Some(Cycle::Monthly), "", "", true);
+        assert_eq!(monthly_cny(&none, &t), None);
+        let totals = totals(&[cny, none], &t, "2026-12-29");
+        assert_eq!(totals.total_monthly_cny, 10_000);
+        assert_eq!(totals.missing_currencies, vec!["（未填币种）".to_string()]);
+    }
+
+    #[test]
+    fn detail_sum_equals_total() {
+        let t = table(&[("USD", "7.1000"), ("PHP", "0.1280")]);
+        let subs = vec![
+            sub("a", Some("20.00"), "USD", Some(Cycle::Monthly), "", "", true),
+            sub("b", Some("1200.00"), "CNY", Some(Cycle::Yearly), "", "", true),
+            sub("c", Some("500.00"), "PHP", Some(Cycle::Monthly), "", "", true),
+            sub("d", Some("99.00"), "USD", Some(Cycle::Once), "", "", true),
+            balance_sub("DeepSeek 余额", "CNY", "88.66", "321.45"),
+        ];
+        let totals = totals(&subs, &t, "2026-12-29");
+        let sum: Cents = totals.items.iter().filter(|i| i.counted).map(|i| i.monthly_cny.unwrap_or(0)).sum();
+        assert_eq!(sum, totals.total_monthly_cny);
+        let sum_a: Cents = totals.items.iter().filter(|i| i.counted).map(|i| i.annual_cny.unwrap_or(0)).sum();
+        assert_eq!(sum_a, totals.total_annual_cny);
+        // USD 20 → 142.00；CNY 1200 年付 → 月均 100；PHP 500 × 0.128 → 64.00
+        assert_eq!(totals.total_monthly_cny, 14_200 + 10_000 + 6_400);
+        assert_eq!(totals.total_annual_cny, (14_200 + 10_000 + 6_400) * 12);
+    }
+
+    // ---------------- 累计已花费（保守口径） ----------------
+
+    #[test]
+    fn spent_boundaries() {
+        let t = table(&[("USD", "7.1000")]);
+        // 起始日 = 今天 → 0
+        let s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-12-29", "2027-01-29", true);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(0));
+        // 起始后整 1 周期 → 1 × 价
+        let s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-11-29", "2026-12-29", true);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(14_200));
+        // 起始后 2 周期
+        let s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-10-29", "2026-12-29", true);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(28_400));
+        // 跨年：2025-12-29 起，到 2026-12-29 共 12 个周期
+        let s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "2025-12-29", "2026-12-29", true);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(14_200 * 12));
+        // 无 start / created_at → 不计
+        let mut s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "", "", true);
+        s.created_at = String::new();
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), None);
+        // 只有 created_at 时用它
+        let mut s2 = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "", "", true);
+        s2.created_at = "2026-11-29".into();
+        assert_eq!(spent_cny(&s2, "2026-12-29", &t), Some(14_200));
+    }
+
+    #[test]
+    fn spent_leap_and_month_anchor() {
+        let t = table(&[("CNY", "1.0000")]);
+        // 闰年 2/28 起：边界 2024-02-28 + 1 月 → 2024-03-28（锚定 28）；到 2024-03-28 整 1 周期
+        let s = sub("s", Some("100.00"), "CNY", Some(Cycle::Monthly), "2024-02-28", "2024-03-28", true);
+        assert_eq!(spent_cny(&s, "2024-03-28", &t), Some(10_000));
+        assert_eq!(spent_cny(&s, "2024-03-27", &t), Some(0));
+        // 1/31 锚定：2024-01-31 起，第 1 期 2024-02-29（闰年夹取），第 2 期 2024-03-31
+        let s = sub("s", Some("100.00"), "CNY", Some(Cycle::Monthly), "2024-01-31", "2024-03-31", true);
+        assert_eq!(spent_cny(&s, "2024-02-29", &t), Some(10_000));
+        assert_eq!(spent_cny(&s, "2024-03-30", &t), Some(10_000));
+        assert_eq!(spent_cny(&s, "2024-03-31", &t), Some(20_000));
+    }
+
+    #[test]
+    fn spent_truncated_by_expire_when_auto_renew_off() {
+        let t = table(&[("USD", "7.1000")]);
+        // 已取消自动续费：2026-10-29 起，到期 2026-12-29（今天之后不续）→ 计数到 2026-12-29
+        let s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-10-29", "2026-12-29", false);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(28_400));
+        // expire 已过：2026-09-29 起、expire 2026-11-29 → 到 11-29 截断（2 周期），即便今天是 12-29
+        let s = sub("s", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-09-29", "2026-11-29", false);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(28_400));
+    }
+
+    #[test]
+    fn spent_yearly_uses_monthly_times_cycles() {
+        let t = table(&[("CNY", "1.0000")]);
+        // 年费 1200：整 1 年 → 1200 CNY；月均 100 × 12
+        let s = sub("y", Some("1200.00"), "CNY", Some(Cycle::Yearly), "2025-12-29", "2026-12-29", true);
+        assert_eq!(spent_cny(&s, "2026-12-29", &t), Some(120_000));
+        assert_eq!(spent_cny(&s, "2026-12-28", &t), Some(0));
+    }
+
+    // ---------------- 汇率表读写 ----------------
+
+    #[test]
+    fn rates_file_roundtrip_and_bad_file_error() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("rates_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rates.json");
+
+        // 不存在 → Ok(None)
+        assert!(load_rates_from(&p).unwrap().is_none());
+
+        // 写入 → 读回一致
+        let mut t = RateTable::default();
+        t.rates.insert(
+            "USD".into(),
+            Rate {
+                rate: "7.1000".into(),
+                as_of: "2026-12-29".into(),
+                source: "manual".into(),
+            },
+        );
+        save_rates_to(&p, &t).unwrap();
+        let back = load_rates_from(&p).unwrap().unwrap();
+        assert_eq!(back.rates["USD"].rate, "7.1000");
+        assert_eq!(back.rates["USD"].as_of, "2026-12-29");
+        assert_eq!(back.fixed_rate("USD"), Some(71_000));
+        assert_eq!(back.fixed_rate("CNY"), Some(10_000));
+
+        // 坏文件 → Err（不静默当 1）
+        std::fs::write(&p, b"{ not json").unwrap();
+        let err = load_rates_from(&p).unwrap_err();
+        assert!(err.contains("解析"), "unexpected err: {}", err);
+        std::fs::write(&p, br#"{"version":1,"rates":{"USD":{"rate":"abc"}}}"#).unwrap();
+        let err = load_rates_from(&p).unwrap_err();
+        assert!(err.contains("无效"), "unexpected err: {}", err);
+        std::fs::write(&p, br#"{"version":1,"rates":{"usd":{"rate":"7.1"}}}"#).unwrap();
+        let err = load_rates_from(&p).unwrap_err();
+        assert!(err.contains("币种代码无效"), "unexpected err: {}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_subscriptions_file_unaffected() {
+        // 老 subscriptions.json（无 kind / balance / source 等新字段）仍能反序列化，且不影响花费计算
+        let old = r#"{"version":1,"subscriptions":[{"id":"1","name":"旧订阅","expire":"2027-01-01"}]}"#;
+        let db: crate::model::Db = serde_json::from_str(old).unwrap();
+        let t = RateTable::default();
+        let totals = totals(&db.subscriptions, &t, "2026-12-29");
+        assert_eq!(totals.total_monthly_cny, 0);
+        assert_eq!(totals.items.len(), 1);
+        assert!(!totals.items[0].counted);
+    }
+
+    #[test]
+    fn format_money_helpers() {
+        assert_eq!(fmt_cny(14_200), "¥142.00");
+        assert_eq!(fmt_cny(123_456_789), "¥1,234,567.89");
+        assert_eq!(fmt_amount(0), "0.00");
+        assert_eq!(fmt_amount(5), "0.05");
+    }
+
+    #[test]
+    fn per_service_share_and_monthly_breakdown() {
+        let t = table(&[("USD", "7.1000"), ("PHP", "0.1280")]);
+        let mut a = sub("a", Some("20.00"), "USD", Some(Cycle::Monthly), "", "", true);
+        a.service = "OpenAI".into();
+        let mut b = sub("b", Some("1200.00"), "CNY", Some(Cycle::Yearly), "", "", true);
+        b.service = "腾讯".into();
+        let totals = totals(&[a, b], &t, "2026-12-29");
+        assert_eq!(totals.per_service.len(), 2);
+        assert_eq!(totals.per_service[0].service, "OpenAI");
+        assert_eq!(totals.per_service[0].monthly_cny, 14_200);
+        assert_eq!(totals.per_service[1].monthly_cny, 10_000);
+        assert_eq!(share_basis_points(14_200, 24_200), 5_867);
+        assert_eq!(share_basis_points(100, 0), 0);
+
+        // 近 6 个月：月付从 2026-11-29 起，今天 2026-12-29 → 2026-12 有 1 次扣费
+        let s = sub("m", Some("20.00"), "USD", Some(Cycle::Monthly), "2026-11-29", "2026-12-29", true);
+        let rows = monthly_breakdown(&[s], &t, "2026-12-29", 6);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].0, "2026-07");
+        assert_eq!(rows[5].0, "2026-12");
+        assert_eq!(rows[5].1, 14_200);
+        assert_eq!(rows[4].1, 0);
+    }
+}

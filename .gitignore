@@ -12,6 +12,9 @@
 /data/private/
 /data/subscriptions*.json
 !/data/subscriptions.example.json
+# 真实汇率表（M7）：手动维护的定点汇率，只存本地，不入库（样例文件除外）
+/data/rates*.json
+!/data/rates.example.json
 *.local.json
 
 # 临时与日志
