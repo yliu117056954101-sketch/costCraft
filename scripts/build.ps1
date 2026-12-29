@@ -12,4 +12,12 @@ if ($Release) {
     New-Item -ItemType Directory -Force -Path "deliverables" | Out-Null
     Copy-Item "target\release\costCraft.exe" "deliverables\costCraft.exe" -Force
     Write-Host "已复制到 deliverables\costCraft.exe"
+    # 正式入口：F:\_apps\costCraft（该目录存在时同步发布，避免只在项目树内更新）
+    $pub = "F:\_apps\costCraft"
+    if (Test-Path $pub) {
+        Copy-Item "target\release\costCraft.exe" "$pub\costCraft.exe" -Force
+        Write-Host "已发布到 $pub\costCraft.exe（正式入口）"
+    } else {
+        Write-Host "提示：$pub 不存在，未发布到正式入口"
+    }
 }

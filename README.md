@@ -4,7 +4,7 @@
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
 - **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
 - **遵循规范**：[PES 协同模式](PES协同模式/README_PES协同模式.md)（`PES协同模式/` 为 junction → `D:\_workspace\_liuyang\.experts\PES`）
-- **当前状态**：2026-12-29 **M7.1 已完成**（v0.9.1，修复桌面端分段控件 interact id 撞车致「花费」切换不可点；M8 月度支出趋势报表 v0.9.0 为上一里程碑）
+- **当前状态**：2026-12-29 **M12 最小化进系统托盘已完成**（v0.12.0，窗口最小化后先确认托盘图标添加成功才隐藏进托盘、失败/超时回退普通最小化、左键恢复/右键菜单、关闭按钮仍直接退出、诊断日志默认写 `<数据目录>/tray-debug.log`；**M13 单实例**：已运行时再双击 exe 只唤起已有窗口、不开新实例；托盘此前不可用的根因是项目目录被标为低完整性（Low Mandatory Level），已提到 Medium 后恢复；**正式入口已改为 `F:\_apps\costCraft`**（桌面快捷方式已重建指向它，`build.ps1 -Release` 会同步发布到该目录）；**M14：窗口 × 按钮也改为收进托盘**（退出走托盘右键「退出」；托盘不可用时 × 放行成正常退出）；**M15：`--tray` 启动模式 + 开机自启**（已注册当前用户开机启动项，启动即收进托盘、不闪窗口）；M11 计价基准 v0.11.0 为上一里程碑）
 
 ## 一、目标与当前范围
 
@@ -22,6 +22,7 @@
 | 账号同步（CLI `sync`） | ✅ M3 / M5a / M5b | 弹出 WebView2 窗口依次读取 ChatGPT 账单页 → Google 订阅页 → WorkBuddy「套餐与积分」页 → DeepSeek「用量信息」页（v0.6.0 新增，余额型），解析套餐/到期(续订)日/价格/周期/自动续费/余额/累计消费，按来源键（`chatgpt` / `google` / `workbuddy` / `deepseek`）合并写入本地 `subscriptions.json`；失败/超时保留旧数据不动 |
 | 余额型记录（DeepSeek） | ✅ M5b | `kind = "balance"`：只记余额与累计消费（无到期日/周期/价格），不参与到期四态统计与续费；桌面端专属「余额」卡片与第 6 张「余额」KPI，CLI `list`/`show` 特殊展示、`check` 不含、`renew` 拒绝（退出码 2） |
 | 桌面端「同步账号」按钮 | ✅ M3 | 顶栏按钮，后台子进程运行 `costCraft sync`（不阻塞界面）；同步中按钮显示「同步中…」禁用，完成后自动刷新列表并提示 |
+| 最小化进系统托盘（M12） | ✅ M12 | 点窗口最小化按钮 → **先让托盘线程 `NIM_ADD`（最多重试 3 次、间隔 200ms）确认图标添加成功（`IconResult{ok:true}`）才隐藏窗口**、任务栏不占位，系统托盘出现 costCraft 图标（内嵌图标 + 悬停提示 `costCraft · 订阅到期监测`），进程继续运行、**隐藏期间 M6 自动同步照常**；添加失败或 2s 超时（`ICON_CONFIRM_TIMEOUT`）→ **回退普通最小化**（窗口留在任务栏可点回，不弹 UI）；托盘图标**左键单击 / 双击**（或右键菜单「打开主窗口」）→ 恢复窗口并聚焦、图标移除；**右键** → 菜单两项「打开主窗口」「退出」；「退出」= 先删托盘图标再正常退出；**窗口关闭按钮（×）= 收进托盘**（M14，与最小化同一条「先确认图标、成功才隐藏」的路径；托盘图标加不上或 2s 超时则放行成正常退出，绝不把用户困住）；**真正退出走托盘右键「退出」**；恢复带 1.5s 防抖（不闪回）；诊断日志默认写 `<数据目录>/tray-debug.log`（超过 512 KB 自动截断）；**恢复由托盘线程用 Win32 `ShowWindow(SW_RESTORE)` 直接恢复主窗口**（egui 视口命令在「已隐藏+已最小化」组合下实测不生效）；**注意：若程序所在目录被标为低完整性（Low Mandatory Level），系统会拒绝注册托盘图标（`NIM_ADD err=5`），需把目录完整性提到 Medium**；仅 Windows；`COSTCRAFT_GUI_PREVIEW` 时禁用 |
 | 自动同步（M6） | ✅ M6 | 桌面端启动先查一次、之后约每 60 秒检查：距上次成功同步满 24h（或从未同步）且不在同步中 → 自动跑一次与手动相同的同步子进程（toast「已自动同步：共 N 条（…）」/「自动同步失败：…」）；失败后 30 分钟冷却；`COSTCRAFT_GUI_PREVIEW` 存在时禁用；CLI `sync --if-due`/`--auto` 未到期直接跳过（rc=0，不建 WebView）；顶栏副标题行显示「上次同步 YYYY-MM-DD HH:MM」 |
 
 ## 二、借鉴的 GitHub 同类型项目（只读借鉴思路，未复制代码）
@@ -39,7 +40,8 @@
 
 ## 三、用法
 
-**桌面端**：双击 `deliverables\costCraft.exe`（或桌面快捷方式 `costCraft.lnk`）打开窗口（默认 960×688，最小 820×560）：
+**桌面端（正式入口 `F:\_apps\costCraft\costCraft.exe`）**：双击 `F:\_apps\costCraft\costCraft.exe`（或桌面快捷方式 `costCraft.lnk`，已重建并指向正式入口）打开窗口（默认 960×688，最小 820×560）；项目内 `deliverables\costCraft.exe` 只是构建产物副本。
+- **开机自启（默认托盘启动，M15）**：已注册当前用户开机启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → 名称 `costCraft`、值 `"F:\_apps\costCraft\costCraft.exe" --tray`。`--tray` = 窗口创建时即不可见并直接收进托盘（开机不闪窗口）；左键/双击托盘图标唤出窗口，**真正退出用托盘右键「退出」**。手动启动不带参数则正常显示窗口。取消自启：删除该注册表值，或在「任务管理器 → 启动」里禁用 costCraft。
 
 - **顶栏**：应用图标 + 粗体 `costCraft`；副标题行 = 「本地存储 · 数据不上传」小徽标 + 弱化小字「上次同步 YYYY-MM-DD HH:MM」（从未同步则 `上次同步 —`，M6）；右侧 `刷新`（幽灵按钮）、`同步账号`（次要按钮，同步中显示「同步中…」并禁用）、`＋ 新增订阅`（主色主按钮）。
 - **KPI 统计卡（可点击筛选）**：6 张——全部记录 / 已过期 / 今天到期 / 临期 ≤7 天 / 正常 / 余额（v0.6.0 新增，青绿色，数值 = 余额型记录条数），色点 + 小标签 + 大号粗体数字；点卡片直接切换下方筛选（选中项主色描边 + 浅底），与分段控件联动。前 5 张的订阅四态计数不含余额型。
@@ -51,6 +53,7 @@
 - **Toast**：右下角浮动胶囊（绿点成功 / 红点失败 + 文案），不占布局不顶动内容，约 4 秒自动消失；同步进度/结果同样走 Toast。
 - **空状态**：无记录时居中圆形「＋」插画 + 引导 + 主按钮「＋ 新增第一条订阅」；筛选/搜索无结果时显示「没有匹配的记录」+「清除筛选」。
 - **自动同步（M6，v0.7.0）**：桌面端启动后先查一次（`last_sync_ts == 0` 或距今 ≥ 24h 视为到期）；保持打开时约每 60 秒检查一次（`request_repaint_after` 定时唤醒，不忙等、不阻塞事件循环），开着过 24h 也会自动刷一次。触发时走与手动「同步账号」完全相同的子进程 `costCraft sync` 流程（WebView 窗口照常出现；登录失效就停在登录页等用户登录）；toast 用自动语义「已自动同步：共 N 条（…）」/「自动同步失败：…」。已有同步在跑时不重复触发；**自动同步失败后本次运行内至少 30 分钟不再自动重试**（手动点「同步账号」不受冷却限制，成功后清除冷却）。`COSTCRAFT_GUI_PREVIEW` 环境变量存在（截图/演示模式）时不自动触发。同步成功后顶栏「上次同步」与列表自动刷新。
+- **最小化到系统托盘（M12，v0.12.0）**：点窗口标题栏的最小化按钮（—）→ 先进入 `Hiding`（本帧**不隐藏窗口**），托盘线程尝试 `Shell_NotifyIconW(NIM_ADD)` 把 costCraft 图标（与窗口同一内嵌图标；悬停提示「costCraft · 订阅到期监测」）加到系统托盘——**最多重试 3 次、每次间隔 200ms**，结果经 `IconResult{ok}` 回报 GUI：只有确认添加成功（`ok = true`）才隐藏主窗口（`Visible(false)`，任务栏不再占位）并进入 `Hidden`；**添加失败，或 2 秒（`ICON_CONFIRM_TIMEOUT`）内没等到回报 → 回退普通最小化**（状态回 `Visible`、不隐藏、不弹任何 UI，窗口留在任务栏可点回；失败后需等窗口被恢复后再次最小化才会重新尝试，不会停在最小化期间反复重试）。隐藏后进程继续在后台运行，**隐藏期间 M6 自动同步照常工作**（仍约每 60 秒检查是否到期，到点照常拉起同步子进程）。**左键单击 / 双击托盘图标**（或右键菜单「打开主窗口」）→ 窗口恢复并聚焦（`Visible(true)` + `Minimized(false)` + `Focus`），同时移除托盘图标；**右键托盘图标** → 弹出菜单两项：「打开主窗口」「退出」；「退出」= 先删托盘图标再正常退出进程。**窗口右上角关闭按钮（×）也是收进托盘**（M14）：与最小化同一条路径——先请求托盘图标，确认添加成功才隐藏窗口；如果图标加不上或 2 秒超时没结果，则**放行成正常退出**（避免窗口既关不掉也进不了托盘）。**真正退出请用托盘图标右键「退出」**。恢复请求带 1.5 秒防抖（状态机 `Restoring` + `RESTORE_GRACE`：在视口确认不再最小化之前忽略残留的最小化信号，避免刚恢复又被缩回托盘）。诊断日志**默认开启**（无需任何环境变量）：追加写 `<数据目录>/tray-debug.log`（数据目录优先 `COSTCRAFT_DATA_DIR`，否则 `%APPDATA%\costCraft`；文件超过 512 KB 时先截断为 0），内容只有托盘事件、`NIM_ADD[第几次/3]` 的 `ok/err/hicon/cx/cy/cb_size/hwnd/id`、状态机迁移与窗口动作，不含订阅数据；写失败静默、不影响功能。托盘仅 Windows 可用；`COSTCRAFT_GUI_PREVIEW` 环境变量存在（截图/演示模式）时禁用。**根因与修复**：曾出现 `NIM_ADD` 三次重试均 `ok=0 err=5`（`ERROR_ACCESS_DENIED`）——原因是**程序所在目录被标为低完整性（`Mandatory Label\Low Mandatory Level`）**，低完整性进程无权向通知区注册图标；把项目目录完整性提到 Medium（`icacls <目录> /setintegritylevel "(OI)(CI)M"`，需管理员权限）后 `NIM_ADD ok=1`，托盘正常。恢复窗口时由托盘线程用 Win32 `ShowWindow(SW_RESTORE)` 直接恢复主窗口（egui 视口命令在「已隐藏+已最小化」下不生效，会导致防抖超时后被误判成再次最小化而重新藏回托盘）。 排查辅助：隐藏诊断子命令 `costCraft tray-probe`（不开 GUI，在主线程逐组试验 `Shell_NotifyIconW(NIM_ADD)` 的参数组合并写 `<数据目录>/tray-probe.log`）用于排查 `NIM_ADD err=5`。
 - 窗口从别的应用切回时自动重读本地数据；桌面端与 CLI 共用同一份 `subscriptions.json`。界面预览见 `assets/preview_main.png`（合成测试数据截图）。
 
 **同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，**依次打开四家页面**——ChatGPT 账单页（`https://chatgpt.com/settings/billing`）→ Google 订阅页（`https://myaccount.google.com/subscriptions`）→ WorkBuddy 个人中心「套餐与积分」页（`https://www.workbuddy.cn/profile/plans-usage`，v0.5.0 新增）→ DeepSeek（v0.10.0 起优先走官方 API 直连，见「四·补3」；未配置 API Key 或 Key 无效时仍打开 `https://platform.deepseek.com/usage` 余额型网页），每页文本稳定且解析成功才进入下一页，读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
@@ -119,7 +122,7 @@ costCraft rate rm <CUR>         删除某币种汇率
 - 桌面端自带自动同步（见上文「桌面端」）：启动查一次 + 开着时约每 60 秒检查，到期（从未同步或距上次成功 ≥ 24h）自动跑；失败冷却 30 分钟；无需额外配置。
 - 不想常开桌面端时，可用 Windows 任务计划程序 / 开机脚本定时调用 CLI：`costCraft.exe sync --auto`（别名 `--if-due`）——距上次成功同步不足 24 小时直接打印「未到同步时间（上次 …），跳过」返回 0，到期才真正弹窗同步。示例（每天 09:00，登录用户会话内运行）：
   ```bat
-  schtasks /Create /TN "costCraft 自动同步" /SC DAILY /ST 09:00 /TR "\"F:\_workspace\liuyang\costCraft\deliverables\costCraft.exe\" sync --auto"
+  schtasks /Create /TN "costCraft 自动同步" /SC DAILY /ST 09:00 /TR "\"F:\_apps\costCraft\costCraft.exe\" sync --auto"
   ```
   （本工具不自动创建计划任务，仅提供用法；计划任务需在用户已登录的桌面会话里跑，WebView2 才能显示窗口。）
 
@@ -362,4 +365,9 @@ costCraft rate rm <CUR>         删除某币种汇率
 - [x] M9 发布 GitHub（2026-12-29，v0.9.0）：隐私脱敏（真实订阅金额/日期/用户名路径 → 虚构值）后推送 GitHub 并发 Release（详见 `memory/MEMORY.md` 留痕）
 - [x] M10 让同步更省事（2026-12-29，v0.10.0）：见「四·补3」——DeepSeek 官方 API 余额直连（`src/keys.rs` 凭据存储 + `key set/clear/list` CLI + GUI `Key` 按钮/`apikey` 弹窗，Key 无效自动回退网页）、静默同步（窗口默认屏幕外 `-3400,-2400`，需要登录才移回屏幕内）、合并规则修复（API 路径保留 `total_spent`、写 `balance_granted/balance_topup` 且幂等）；`cargo test` 64 项全过；e2e mock（本地 mock 200 → API 直连不开 DeepSeek 网页、余额/赠金/充值入库且累计消费保留；mock 401 → 自动回退网页流程）
 - [x] M11 计价基准——官方美元标价（2026-12-29，v0.11.0）：见「四·补4」——`Subscription` 增 `pricing` / `official_price`（serde default，老数据兼容）；花费全口径（月均/年化/累计/按币种/趋势）按计价基准解析（官方 USD 标价优先，缺失回退并标注）；同步不改写计价基准；CLI `price set/clear/list` + `cost` 报表「计价/实际扣款」列；GUI 花费明细「官方价」按钮/弹窗（预填建议表 ChatGPT Plus $20.00 / Google AI Pro $19.99）+ 编辑弹窗计价基准选项；`cargo test` 74 项全过（+10）；e2e `cost-m11`（官方价条目按 USD 计、PHP 实际价只展示、`rate rm PHP` 后无缺汇率提示）实测与手算一致
-- [ ] M11（待定）提醒通知 / 托盘等（按需）
+- [x] M12 最小化进系统托盘（2026-12-29，v0.12.0）：新增 `src/tray.rs`（纯函数状态机 `tray_step(state, input, now)` 四态 `Visible / Hiding{since} / Hidden / Restoring{since}` + 输入枚举 `TrayInput::{Minimized, IconResult}`，**唯一隐藏边 = `Hiding + IconResult{ok:true}`**（托盘图标确认添加成功才隐藏窗口），失败或 `ICON_CONFIRM_TIMEOUT` 2000ms 超时回退普通最小化；`menu_action` 菜单映射；`#[cfg(windows)]` 独立线程隐藏窗口 `CreateWindowExW` + `Shell_NotifyIconW`（`NIM_ADD` 最多重试 3 次 × 间隔 200ms，结果回报 `TrayEvent::IconResult{ok}`）+ `GetMessageW` 循环，手写 `extern "system"` FFI 零新依赖，非 Windows 空实现；诊断日志 `log_line` 默认始终开启写 `<数据目录>/tray-debug.log`，>512 KB 自动截断）；`src/gui.rs` 在 `App::logic` 每帧收取 `TrayEvent::{IconResult, Show, Quit}` 并驱动状态机（`tray_fallback` 防失败后窗口停在最小化期间无限重试；非 `Hiding` 态晚到 `IconResult{ok:true}` 调 `hide_icon` 清孤儿图标；eframe 0.38 窗口隐藏时只跑 `logic`，故 `poll_sync` / `maybe_auto_sync` 一并移入 `logic`，隐藏期间自动同步照常）；左键单击/双击或菜单「打开主窗口」→ `Visible(true)`+`Minimized(false)`+`Focus`；菜单「退出」→ 先 `NIM_DELETE` 再 `Close`；× 仍直接退出；`COSTCRAFT_GUI_PREVIEW` 禁用；恢复路径防抖（`Restoring` + `RESTORE_GRACE` 1500ms，消除刚恢复又被缩回托盘）；`cargo test` 90 项全过（+16：状态机 / 图标确认与失败超时回退 / 恢复防抖 / 菜单映射 / 平台 / `tray-probe` 变体表与行格式）；debug/release 零告警；release exe 7,944,192 B（sha256 `8f0b0643…`，FileVersion 0.12.0.0）；托盘线程冒烟（隐藏窗口 + 图标 + 退出清理）通过（本机实测 `NIM_ADD` 返回 `err=5 ERROR_ACCESS_DENIED`，走失败回退分支，根因待排查；已加隐藏诊断子命令 `costCraft tray-probe` 逐组试验 `NIM_ADD` 参数用于排查）；GUI 点击目验待老大
+- [x] M13 单实例（2026-12-29，v0.12.0）：新增 `src/single_instance.rs`——命名互斥量 `Local\costCraftSingleInstance`（首个实例持有句柄到进程结束），已存在则按窗口标题精确找到主窗口、`SW_RESTORE`/`SW_SHOW` + `SetForegroundWindow` 后以退出码 0 退出，绝不开第二个实例；仅作用于「无参数 GUI 启动」，所有 CLI 子命令不受影响；`gui.rs` 新增 `pub const WINDOW_TITLE` 与 `with_title` 同源；`cargo test` 94 项全过（+4 决策单测）；实测：实例 1 最小化后启动实例 2 → 实例 2 打印「costCraft 已在运行，已唤起现有窗口」并退出、进程数保持 1、实例 1 窗口恢复为未最小化；GUI 运行时 `costCraft list` 正常
+- [x] M12 收尾（2026-12-29，v0.12.0）：定位托盘 `NIM_ADD err=5` 根因 = 项目目录被标为低完整性（Low Mandatory Level），提到 Medium 后 `NIM_ADD ok=1`；恢复路径改为托盘线程 Win32 `ShowWindow(SW_RESTORE)`（egui 视口命令在「已隐藏+已最小化」下不生效）；端到端实测：最小化 → 图标注册成功并隐藏窗口 → 模拟左键点击托盘 → 窗口恢复
+- [x] M14 关闭按钮 × 收进托盘（2026-12-29，v0.12.0）：`TrayInput` 新增 `CloseRequested`，`Visible + CloseRequested → Hiding`（与最小化同一条「图标确认成功才隐藏」的路）；`tray_tick` 用 `viewport().close_requested()` + `ViewportCommand::CancelClose` 拦截关闭请求，`tray_from_close` / `tray_closing` / `tray_close_pending` 三个标志区分「× 触发」「主动关闭」「待喂状态机」；× 触发后图标失败或超时 → 放行关闭（正常退出），托盘「退出」→ `tray_closing = true` 不再拦截；`cargo test` 97 项全过（+3）；release 7,948,800 B（sha256 `4545dffd…`）；实测：× → 窗口隐藏 + 图标注册成功 + 进程仍在；左键托盘 → 恢复；再 × → 再次收进托盘；托盘「退出」→ 删图标后进程退出
+- [x] M15 `--tray` 启动 + 开机自启（2026-12-29，v0.12.0）：`TrayInput` 新增 `StartHidden`（`Visible + StartHidden → Hiding`，与最小化/× 同一条「图标确认成功才隐藏」的路）；`run_gui(start_hidden)` 用 `ViewportBuilder::with_visible(false)` 让窗口创建时即不可见（开机不闪窗口），`tray_tick` 首帧把 `StartHidden` 喂进状态机；`--tray` 触发时图标失败/超时/托盘线程未就绪 → **改为显示窗口**（与 × 的「放行关闭」、最小化的「回退任务栏」不同，避免出现看不见也点不到的实例）；`main.rs` 支持 `costCraft --tray`（仍走单实例检查），help 补一行；`cargo test` 99 项全过（+2）；release 7,949,824 B（sha256 `521793ad…`）；实测 `--tray` 启动后无可见窗口 + 托盘图标注册成功，左键托盘 → 窗口显示，托盘「退出」→ 进程退出；已注册 `HKCU\…\Run` 开机启动项（值含 `--tray`）
+- [ ] M16（待定）提醒通知等（按需）

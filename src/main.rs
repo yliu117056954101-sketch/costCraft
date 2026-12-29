@@ -14,7 +14,9 @@ mod date;
 mod gui;
 mod keys;
 mod model;
+mod single_instance;
 mod sync;
+mod tray;
 mod webprobe;
 
 use model::{Cycle, Db, RenewRecord, Subscription};
@@ -101,9 +103,15 @@ fn main() {
     // 必须在任何打印之前：release GUI 子系统下命令行用法挂接父控制台
     attach_parent_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        // 无参数 → 桌面端（双击 exe 即进入图形界面）
-        if let Err(e) = gui::run_gui() {
+    // 无参数 → 桌面端（双击 exe 即进入图形界面）；`--tray` → 桌面端但启动即收进托盘（开机自启用）
+    if args.is_empty() || args[0] == "--tray" {
+        let start_hidden = !args.is_empty();
+        // M13 单实例：已有实例在运行时，把它的窗口唤到前台后立即退出，不开第二个
+        if !single_instance::acquire_or_activate() {
+            println!("costCraft 已在运行，已唤起现有窗口");
+            return;
+        }
+        if let Err(e) = gui::run_gui(start_hidden) {
             eprintln!("启动桌面端失败: {}", e);
             std::process::exit(1);
         }
@@ -133,6 +141,8 @@ fn main() {
         "rate" => cmd_rate(&args[1..]),
         "key" => cmd_key(&args[1..]),
         "price" => cmd_price(&args[1..]),
+        // 隐藏诊断子命令：不开 GUI，主线程逐组试验 Shell_NotifyIconW(NIM_ADD) 参数（排查 err=5）
+        "tray-probe" => tray::run_probe(),
         "help" | "-h" | "--help" => {
             print_help();
             0
@@ -186,6 +196,8 @@ fn print_help() {
                                 同步拉到的价格继续作「实际扣款」参考展示）
   costCraft price clear <id>      回退按同步价格计价
   costCraft price list            列出所有记录的计价基准（官方价 / 实际价）
+  costCraft tray-probe            诊断用：主线程逐组试验 Shell_NotifyIconW(NIM_ADD) 参数，结果写 stdout 与 <数据目录>/tray-probe.log（排查 err=5）
+  costCraft --tray                桌面端启动后直接收进托盘（开机自启默认用这个；退出走托盘右键「退出」）
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
 汇率: %APPDATA%\costCraft\rates.json（手动维护；CNY 为基准币种，汇率恒为 1:1）

@@ -18,7 +18,7 @@ import struct
 import sys
 from ctypes import wintypes
 
-TARGET_EXE = r"F:\_workspace\liuyang\costCraft\deliverables\costCraft.exe"
+TARGET_EXE = r"F:\_apps\costCraft\costCraft.exe"  # 正式入口（2026-12-29 起；原为项目 deliverables）
 WORK_DIR = os.path.dirname(TARGET_EXE)
 NAME = "costCraft 订阅到期监测"
 LNK_NAME = "costCraft.lnk"

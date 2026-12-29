@@ -11,6 +11,7 @@ use crate::cost;
 use crate::date;
 use crate::keys;
 use crate::model::{self, Cycle, Db, RenewRecord, Subscription};
+use crate::tray;
 use eframe::egui;
 use egui::epaint::Shadow;
 use egui::{
@@ -21,6 +22,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const WARN_DAYS: i64 = 7;
+/// 主窗口标题（`single_instance` 靠它精确匹配已有窗口，改这里即可同步）。
+pub const WINDOW_TITLE: &str = "costCraft · 订阅到期监测";
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 /// M6 自动同步：启动先查一次，之后约每 60 秒检查一次是否到期（`model::sync_due`）。
 const AUTO_SYNC_CHECK_SECS: u64 = 60;
@@ -912,11 +915,28 @@ pub struct GuiApp {
     last_auto_attempt: Option<Instant>,
     /// 最近一次同步是否失败（失败后进入冷却；成功或手动成功后清除）
     auto_failed: bool,
+    /// M12 托盘：窗口状态（显示中 / 等图标确认 / 已隐藏到托盘 / 恢复中防抖，状态机见 `tray::tray_step`）
+    tray_state: tray::TrayState,
+    /// M12 托盘控制器（首次最小化时惰性启动；预览模式 / 非 Windows 恒为 None）
+    tray: Option<tray::TrayController>,
+    /// M12 托盘：最近一次隐藏请求失败/超时已回退普通最小化 → 等窗口恢复（视口不再报 `Some(true)`）才允许再次发起，
+    /// 避免窗口停在最小化状态期间反复重试（刷日志 / 事后突然藏窗口）
+    tray_fallback: bool,
+    /// M14：× 触发的「收进托盘」请求待喂给状态机（一次性）。
+    tray_close_pending: bool,
+    /// M14：当前 Hiding 尝试由 × 触发（失败/超时应放行关闭，而不是回退最小化）。
+    tray_from_close: bool,
+    /// M14：我们主动发起的关闭（托盘「退出」或托盘不可用时的回退），此时不再拦截关闭请求。
+    tray_closing: bool,
+    /// M15：带 `--tray` 启动时待喂给状态机的一次性请求（窗口以不可见方式创建）。
+    tray_start_hidden: bool,
+    /// M15：当前 Hiding 尝试由 `--tray` 启动触发（失败/超时应改为显示窗口，而不是回退或退出）。
+    tray_from_start: bool,
     icon_tex: TextureHandle,
 }
 
 impl GuiApp {
-    fn new(icon_tex: TextureHandle) -> Self {
+    fn new(icon_tex: TextureHandle, start_hidden: bool) -> Self {
         let mut app = GuiApp {
             db: Db::default(),
             filter: Filter::All,
@@ -936,6 +956,14 @@ impl GuiApp {
             last_auto_check: None,
             last_auto_attempt: None,
             auto_failed: false,
+            tray_state: tray::TrayState::Visible,
+            tray: None,
+            tray_fallback: false,
+            tray_close_pending: false,
+            tray_from_close: false,
+            tray_closing: false,
+            tray_start_hidden: start_hidden,
+            tray_from_start: false,
             icon_tex,
         };
         match model::load_db() {
@@ -1314,6 +1342,227 @@ impl GuiApp {
             return;
         }
         self.start_sync(ctx, true);
+    }
+
+    /// M12 托盘：每帧处理（在 `App::logic` 里调用——窗口可见时先于 `ui`，隐藏到托盘期间 eframe 只跑 `logic`）。
+    /// 1) 收取托盘线程事件（图标结果 `IconResult` / 恢复 `Show` / 退出 `Quit`，不阻塞）；
+    /// 2) 状态机（纯函数 `tray::tray_step`，传入 `Instant::now()`）：
+    ///    - `Visible` + 被最小化 → `Hiding`：**本帧绝不隐藏窗口**，只请求托盘线程添加图标（`show_icon`）；
+    ///    - `Hiding` + `IconResult { ok: true }`（图标确认添加成功）→ `Hidden` + `Visible(false)` 隐藏窗口；
+    ///    - `Hiding` + `IconResult { ok: false }` 或超过 `ICON_CONFIRM_TIMEOUT` 无结果 → 回 `Visible`、不隐藏
+    ///      （回退普通最小化：窗口留在任务栏可点回，不弹任何 UI，只写诊断日志）；
+    ///    - 失败回退后等窗口先被恢复（视口不再报 `Some(true)`）才允许再次发起（`tray_fallback`），避免停在
+    ///      最小化期间反复重试；托盘线程 / 隐藏窗口已创建则复用；
+    /// 3) `Show` → `Visible(true)` + `Minimized(false)` + `Focus` 恢复并聚焦，状态置 `Restoring { since }` 防抖
+    ///    （等视口明确回报一次 `Some(false)` 或 `RESTORE_GRACE` 超时前忽略残留 `minimized == Some(true)`）；
+    ///    `Quit` → 关掉托盘线程（NIM_DELETE）再发 `Close` 让 eframe 正常退出（不拦截关闭）。
+    /// `COSTCRAFT_GUI_PREVIEW`（截图/演示模式）与非 Windows 整体禁用；诊断日志始终写 `<数据目录>/tray-debug.log`。
+    fn tray_tick(&mut self, ctx: &egui::Context) {
+        if std::env::var_os("COSTCRAFT_GUI_PREVIEW").is_some() || !tray::supported() {
+            return;
+        }
+        // 0) 托盘线程 → GUI 线程事件（不阻塞）
+        let mut icon_result: Option<bool> = None;
+        let mut show = false;
+        let mut quit = false;
+        if let Some(tray) = &self.tray {
+            while let Some(ev) = tray.poll() {
+                match ev {
+                    tray::TrayEvent::IconResult { ok } => icon_result = Some(ok),
+                    tray::TrayEvent::Show => show = true,
+                    tray::TrayEvent::Quit => quit = true,
+                }
+            }
+        }
+        if let Some(ok) = icon_result {
+            tray::log_line(&format!(
+                "GUI 收到 IconResult ok={} 当前状态={:?}",
+                ok, self.tray_state
+            ));
+        }
+
+        // 0.5) M14：拦截窗口关闭按钮（×）——× = 收进托盘；真正退出走托盘右键「退出」
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.tray_closing {
+                tray::log_line("GUI 收到关闭请求（主动关闭中）：放行，不拦截");
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                tray::log_line("GUI 拦截关闭请求（×）：改为收进托盘（已发 CancelClose）");
+                if matches!(self.tray_state, tray::TrayState::Visible) {
+                    self.tray_close_pending = true;
+                }
+            }
+        }
+
+        // 1) 状态机（纯函数）
+        let prev = self.tray_state;
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        // 失败/超时回退普通最小化后：视口先不再报 Some(true)（窗口被用户恢复）才允许再次发起托盘隐藏请求
+        if minimized != Some(true) {
+            self.tray_fallback = false;
+        }
+        let effective = if self.tray_fallback { None } else { minimized };
+        let close_trigger = self.tray_close_pending && matches!(prev, tray::TrayState::Visible);
+        if close_trigger {
+            self.tray_close_pending = false;
+        }
+        let start_trigger = self.tray_start_hidden && matches!(prev, tray::TrayState::Visible);
+        if start_trigger {
+            self.tray_start_hidden = false;
+        }
+        let input = match (prev, icon_result) {
+            (tray::TrayState::Hiding { .. }, Some(ok)) => tray::TrayInput::IconResult { ok },
+            _ if close_trigger => tray::TrayInput::CloseRequested,
+            _ if start_trigger => tray::TrayInput::StartHidden,
+            _ => tray::TrayInput::Minimized(effective),
+        };
+        let now = Instant::now();
+        let step = tray::tray_step(prev, input, now);
+        self.tray_state = step.next;
+        match (prev, step.next, input) {
+            // ① Visible + Some(true) → Hiding：本帧不隐藏窗口，只请求托盘线程添加图标（等 IconResult 确认）
+            (tray::TrayState::Visible, tray::TrayState::Hiding { .. }, _) => {
+                tray::log_line(&format!(
+                    "GUI 状态机 Visible+minimized={:?} → Hiding：请求显示托盘图标（本帧不隐藏窗口，等 IconResult 确认）",
+                    minimized
+                ));
+                self.tray_from_close = close_trigger;
+                self.tray_from_start = start_trigger;
+                let ready = {
+                    let tray = self
+                        .tray
+                        .get_or_insert_with(|| tray::TrayController::start(ctx.clone()));
+                    if tray.ready() {
+                        tray.show_icon();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !ready {
+                    self.tray_state = tray::TrayState::Visible;
+                    if self.tray_from_start {
+                        // M15：`--tray` 启动但托盘线程起不来 → 必须把窗口显示出来，否则用户看不到也点不到
+                        self.tray_from_start = false;
+                        tray::log_line("托盘线程未就绪且本次为 --tray 启动：改为显示窗口");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    } else if self.tray_from_close {
+                        // M14：× 触发但托盘线程起不来 → 放行关闭，避免把用户困在窗口里
+                        self.tray_from_close = false;
+                        self.tray_closing = true;
+                        tray::log_line("托盘线程未就绪且本次由 × 触发：放行关闭（正常退出）");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        // 托盘线程 / 隐藏窗口没起来（极端情况）：不隐藏，回退系统默认最小化到任务栏
+                        self.tray_fallback = true;
+                        tray::log_line("托盘线程未就绪：放弃隐藏窗口，回退系统默认最小化到任务栏");
+                    }
+                }
+            }
+            // ② Hiding + IconResult{ok:true} → Hidden：图标确认添加成功，此刻才真正隐藏窗口
+            (tray::TrayState::Hiding { .. }, tray::TrayState::Hidden, _) => {
+                let from_close = self.tray_from_close;
+                let from_start = self.tray_from_start;
+                self.tray_from_close = false;
+                self.tray_from_start = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                tray::log_line(&format!(
+                    "GUI 状态机 Hiding+IconResult(ok=true) → Hidden：托盘图标已确认添加，执行隐藏窗口 Visible(false)（由{}触发）",
+                    if from_close {
+                        "× 关闭按钮"
+                    } else if from_start {
+                        "--tray 启动"
+                    } else {
+                        "最小化"
+                    }
+                ));
+            }
+            // ③ Hiding + IconResult{ok:false} → Visible：添加失败，回退普通最小化，不隐藏窗口
+            (
+                tray::TrayState::Hiding { .. },
+                tray::TrayState::Visible,
+                tray::TrayInput::IconResult { ok },
+            ) => {
+                if self.tray_from_start {
+                    // M15：`--tray` 启动但图标加不上 → 必须显示窗口，否则用户既看不到也点不到
+                    self.tray_from_start = false;
+                    tray::log_line(&format!(
+                        "GUI 状态机 --tray 启动的 Hiding+IconResult(ok={}) → 托盘不可用：改为显示窗口",
+                        ok
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                } else if self.tray_from_close {
+                    // M14：× 触发但图标加不上 → 放行关闭（否则窗口既关不掉也进不了托盘）
+                    self.tray_from_close = false;
+                    self.tray_closing = true;
+                    tray::log_line(&format!(
+                        "GUI 状态机 × 触发的 Hiding+IconResult(ok={}) → 托盘不可用：放行关闭（正常退出）",
+                        ok
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.tray_fallback = true;
+                    tray::log_line(&format!(
+                        "GUI 状态机 Hiding+IconResult(ok={}) → Visible：托盘图标添加失败，不隐藏窗口（回退普通最小化到任务栏）",
+                        ok
+                    ));
+                }
+            }
+            // ④ Hiding + 超过 ICON_CONFIRM_TIMEOUT 仍无结果 → Visible：超时兜底，不隐藏窗口
+            (tray::TrayState::Hiding { .. }, tray::TrayState::Visible, _) => {
+                if self.tray_from_start {
+                    self.tray_from_start = false;
+                    tray::log_line("GUI 状态机 --tray 启动的 Hiding 超时（ICON_CONFIRM_TIMEOUT）→ 托盘不可用：改为显示窗口");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                } else if self.tray_from_close {
+                    self.tray_from_close = false;
+                    self.tray_closing = true;
+                    tray::log_line("GUI 状态机 × 触发的 Hiding 超时（ICON_CONFIRM_TIMEOUT）→ 托盘不可用：放行关闭（正常退出）");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.tray_fallback = true;
+                    tray::log_line("GUI 状态机 Hiding 超时（ICON_CONFIRM_TIMEOUT）→ Visible：放弃隐藏窗口（回退普通最小化到任务栏）");
+                }
+            }
+            _ => {}
+        }
+        // 非 Hiding 态收到 IconResult（晚到 / 重复）：不改状态机；若图标已加上但窗口不在托盘隐藏态，
+        // 让托盘线程移除，避免孤儿图标（例如超时兜底之后才到达的 ok=true）
+        if let Some(ok) = icon_result {
+            if !matches!(prev, tray::TrayState::Hiding { .. }) {
+                tray::log_line(&format!(
+                    "GUI 忽略非 Hiding 态的 IconResult ok={}（prev={:?}）",
+                    ok, prev
+                ));
+                if ok && !matches!(self.tray_state, tray::TrayState::Hidden) {
+                    if let Some(tray) = &self.tray {
+                        tray.hide_icon();
+                    }
+                }
+            }
+        }
+
+        // 2) 恢复 / 退出
+        if show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // 防抖：不直接回 Visible——等视口明确报一次 Some(false)（或 RESTORE_GRACE 超时）才离开恢复态
+            self.tray_state = tray::TrayState::Restoring {
+                since: Instant::now(),
+            };
+            tray::log_line(
+                "GUI 收到 Show：恢复窗口并聚焦（Visible(true)+Minimized(false)+Focus），进入 Restoring 防抖",
+            );
+        }
+        if quit {
+            self.tray_closing = true; // 主动关闭：不再拦截随后的关闭请求
+            tray::log_line("GUI 收到 Quit：关闭托盘线程（NIM_DELETE）并发 ViewportCommand::Close 正常退出");
+            if let Some(tray) = self.tray.take() {
+                tray.shutdown(); // 隐藏窗口 WM_CLOSE → WM_DESTROY：NIM_DELETE + PostQuitMessage，托盘线程退出
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close); // 正常关窗退出（不 CancelClose）
+        }
     }
 
     /// 非阻塞收取同步子进程结果；结束后刷新列表并 toast。
@@ -3193,13 +3442,21 @@ fn clip_text(s: &str, max_w: f32, font_size: f32) -> String {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for GuiApp {
+    /// 每帧先跑（可见时在 `ui` 之前；窗口最小化/隐藏时 eframe 只调用本函数、不跑 egui pass，见 eframe 0.38
+    /// `App::logic` 文档）——所以托盘状态机、托盘事件、同步结果收取与 M6 自动同步都放这里：
+    /// 隐藏到托盘期间自动同步照常工作，托盘点击经 `ctx.request_repaint()` 唤醒后在这里被处理。
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // M12 托盘最小化（状态机 + 托盘事件；预览模式/非 Windows 禁用）
+        self.tray_tick(ctx);
+        // 收取后台同步子进程的结果（不阻塞事件循环）
+        self.poll_sync(ctx);
+        // M6 自动同步：启动后先查一次、之后约每 60 秒查一次是否到期（失败冷却 30 分钟；预览模式禁用）
+        self.maybe_auto_sync(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_style(&ctx);
-        // 收取后台同步子进程的结果（不阻塞事件循环）
-        self.poll_sync(&ctx);
-        // M6 自动同步：启动后先查一次、之后约每 60 秒查一次是否到期（失败冷却 30 分钟；预览模式禁用）
-        self.maybe_auto_sync(&ctx);
         // Toast 约 4 秒自动消失（定时重绘，不阻塞）
         if let Some(t) = &self.toast {
             let now = Instant::now();
@@ -3286,27 +3543,32 @@ impl eframe::App for GuiApp {
 }
 
 /// 启动桌面端。
-pub fn run_gui() -> eframe::Result<()> {
+pub fn run_gui(start_hidden: bool) -> eframe::Result<()> {
     let icon = egui::IconData {
         rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
         width: 64,
         height: 64,
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960.0, 688.0])
+        .with_min_inner_size([820.0, 560.0])
+        .with_title(WINDOW_TITLE)
+        .with_icon(icon);
+    if start_hidden {
+        // M15：窗口创建时即不可见，避免开机自启时闪一下窗口；托盘图标由 tray_tick 首帧请求
+        viewport = viewport.with_visible(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 688.0])
-            .with_min_inner_size([820.0, 560.0])
-            .with_title("costCraft · 订阅到期监测")
-            .with_icon(icon),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "costCraft",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             let icon_tex = load_icon_texture(&cc.egui_ctx);
-            Ok(Box::new(GuiApp::new(icon_tex)))
+            Ok(Box::new(GuiApp::new(icon_tex, start_hidden)))
         }),
     )
 }
