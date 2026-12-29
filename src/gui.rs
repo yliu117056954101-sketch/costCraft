@@ -4,11 +4,12 @@
 //! 功能：订阅列表（状态/到期/筛选/搜索）+ 新增/编辑/续费/删除 + 同步账号 + 本地 JSON 持久化
 //! + 花费视图（M7：多币种统一折算人民币 CNY，手动汇率表）。
 //! 数据与命令行共用 `model`（`COSTCRAFT_DATA_DIR` 覆盖；默认三级回退见 model.rs）。
-//! 开发开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|formerr|cost|cost_rate` 启动即打开对应弹窗/视图；
+//! 开发开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|formerr|cost|cost_rate|apikey` 启动即打开对应弹窗/视图；
 //! `COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框。
 
 use crate::cost;
 use crate::date;
+use crate::keys;
 use crate::model::{self, Cycle, Db, RenewRecord, Subscription};
 use eframe::egui;
 use egui::epaint::Shadow;
@@ -796,6 +797,25 @@ enum CardAction {
     Renew(String),
     Edit(Subscription),
     Delete(String, String),
+    /// M10：打开 API Key 设置弹窗（参数为服务名，如 "deepseek"）
+    ApiKey(String),
+}
+
+/// API Key 设置弹窗表单（M10）：密码框输入，明文不落日志。
+struct ApiKeyForm {
+    service: String,
+    input: String,
+    error: String,
+}
+
+impl ApiKeyForm {
+    fn new(service: &str) -> Self {
+        ApiKeyForm {
+            service: service.to_string(),
+            input: String::new(),
+            error: String::new(),
+        }
+    }
 }
 
 /// 顶部视图切换（M7）：订阅列表 / 花费报表。
@@ -843,6 +863,8 @@ pub struct GuiApp {
     /// 汇率编辑弹窗（M7）。
     rate_form: Option<RateForm>,
     form: Option<FormState>,
+    /// API Key 设置弹窗（M10）。
+    key_form: Option<ApiKeyForm>,
     confirm_delete: Option<(String, String)>,
     toast: Option<Toast>,
     last_focused: Option<bool>,
@@ -870,6 +892,7 @@ impl GuiApp {
             rates_exists: false,
             rate_form: None,
             form: None,
+            key_form: None,
             confirm_delete: None,
             toast: None,
             last_focused: None,
@@ -911,6 +934,10 @@ impl GuiApp {
                     if let Some(s) = app.db.subscriptions.first() {
                         app.confirm_delete = Some((s.id.clone(), s.name.clone()));
                     }
+                }
+                "apikey" => {
+                    // 截图核对用：打开 DeepSeek API Key 设置弹窗（带已存 key 的脱敏提示）
+                    app.key_form = Some(ApiKeyForm::new("deepseek"));
                 }
                 "cost" => {
                     // 截图核对用：直接进入花费视图
@@ -1047,6 +1074,8 @@ impl GuiApp {
                 kind: String::new(),
                 balance: None,
                 total_spent: None,
+                balance_granted: None,
+                balance_topup: None,
                 plan: form.plan.trim().to_string(),
                 price: price_opt,
                 currency: form.currency.trim().to_uppercase(),
@@ -1455,6 +1484,7 @@ impl GuiApp {
         let mut renew_id: Option<String> = None;
         let mut edit_sub: Option<Subscription> = None;
         let mut del_req: Option<(String, String)> = None;
+        let mut api_key_req: Option<String> = None;
         egui::ScrollArea::vertical()
             .id_salt("subs_scroll")
             .auto_shrink([false, false])
@@ -1465,6 +1495,7 @@ impl GuiApp {
                         Some(CardAction::Renew(id)) => renew_id = Some(id),
                         Some(CardAction::Edit(sub)) => edit_sub = Some(sub),
                         Some(CardAction::Delete(id, name)) => del_req = Some((id, name)),
+                        Some(CardAction::ApiKey(svc)) => api_key_req = Some(svc),
                         None => {}
                     }
                 }
@@ -1477,6 +1508,9 @@ impl GuiApp {
         }
         if let Some(req) = del_req {
             self.confirm_delete = Some(req);
+        }
+        if let Some(svc) = api_key_req {
+            self.key_form = Some(ApiKeyForm::new(&svc));
         }
     }
 
@@ -2474,6 +2508,124 @@ impl GuiApp {
         }
     }
 
+    /// API Key 设置弹窗（M10）：密码框输入，保存到本机 keys.json（脱敏展示）。
+    /// 同步时 DeepSeek 余额优先走官方 API 直连（不再开网页）；无效时自动回退网页流程。
+    fn apikey_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut form) = self.key_form.take() else {
+            return;
+        };
+        let svc_zh = if form.service == "deepseek" { "DeepSeek" } else { &form.service };
+        let existing = keys::get_api_key(&form.service);
+        let mut save = false;
+        let mut clear = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("costcraft_apikey_modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(15, 20, 38, 150))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card)
+                    .corner_radius(16)
+                    .inner_margin(Margin::same(24))
+                    .shadow(modal_shadow()),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(btxt(format!("设置 {} API Key", svc_zh), 17.0, p.ink));
+                ui.add_space(6.0);
+                ui.label(rtxt(
+                    "配置后余额走官方 API 直连：同步更快，且不再打开 DeepSeek 网页。Key 只保存在本机数据目录（keys.json），界面与日志仅显示脱敏片段。",
+                    12.5,
+                    p.sub,
+                ));
+                ui.add_space(14.0);
+                // 已保存的 key：脱敏提示
+                if let Some(k) = &existing {
+                    ui.horizontal(|ui| {
+                        ui.label(rtxt("已保存：", 12.0, p.sub));
+                        ui.label(btxt(keys::mask_key(k), 12.0, p.ink));
+                    });
+                    ui.add_space(8.0);
+                }
+                // 密码框（Grid 首帧会压缩定宽输入，改用 horizontal 精确布局）
+                ui.horizontal(|ui| {
+                    ui.label(rtxt("Key", 13.0, p.sub));
+                    ui.add_space(6.0);
+                    let width = ui.available_width() - 34.0;
+                    let resp = egui::TextEdit::singleline(&mut form.input)
+                        .password(true)
+                        .hint_text("sk-…")
+                        .desired_width(width)
+                        .font(FontId::new(13.5, FontFamily::Proportional))
+                        .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(8, 6)))
+                        .show(ui);
+                    if !form.error.is_empty() {
+                        ui.painter().rect_stroke(
+                            resp.response.rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.2, p.red),
+                            StrokeKind::Inside,
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+                if !form.error.is_empty() {
+                    ui.label(rtxt(&form.error, 12.0, p.red));
+                }
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, "保存", BtnKind::Primary, true) {
+                        save = true;
+                    }
+                    if existing.is_some() {
+                        ui.add_space(4.0);
+                        if button(ui, "清除已存", BtnKind::OutlineDanger, true) {
+                            clear = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if button(ui, "取消", BtnKind::Secondary, true) {
+                        cancel = true;
+                    }
+                });
+            });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if save {
+            let key = form.input.trim().to_string();
+            if key.is_empty() {
+                form.error = "API Key 不能为空".to_string();
+                self.key_form = Some(form);
+            } else if key.len() < 8 {
+                form.error = "API Key 长度异常（DeepSeek 的 Key 以 sk- 开头，请检查是否复制完整）".to_string();
+                self.key_form = Some(form);
+            } else {
+                match keys::set_api_key(&form.service, &key) {
+                    Ok(_) => {
+                        self.set_toast(
+                            format!("已保存 {} API Key（{}）", svc_zh, keys::mask_key(&key)),
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        form.error = e;
+                        self.key_form = Some(form);
+                    }
+                }
+            }
+        } else if clear {
+            match keys::clear_api_key(&form.service) {
+                Ok(_) => self.set_toast(format!("已清除 {} API Key（同步时余额将改走网页流程）", svc_zh), true),
+                Err(e) => self.set_toast(e, false),
+            }
+        } else if cancel {
+            // 直接丢弃
+        } else {
+            // 弹窗仍开着：放回状态
+            self.key_form = Some(form);
+        }
+    }
+
     /// 右下角浮动胶囊 Toast（不占布局），约 4 秒自动消失。
     fn toast_overlay(&self, ctx: &egui::Context, p: &Palette) {
         let Some(t) = &self.toast else {
@@ -2599,6 +2751,20 @@ fn record_card(ui: &mut Ui, p: &Palette, s: &Subscription, days: i64) -> Option<
                                 p.sub,
                             ));
                         }
+                        if let Some(g) = &s.balance_granted {
+                            ui.label(rtxt(
+                                format!("赠送 {}", money_text(g, &s.currency)),
+                                11.0,
+                                p.muted,
+                            ));
+                        }
+                        if let Some(t) = &s.balance_topup {
+                            ui.label(rtxt(
+                                format!("充值 {}", money_text(t, &s.currency)),
+                                11.0,
+                                p.muted,
+                            ));
+                        }
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if button_sized(ui, "删除", BtnKind::OutlineDanger, true, 28.0, 9.0, 12.0) {
@@ -2607,6 +2773,18 @@ fn record_card(ui: &mut Ui, p: &Palette, s: &Subscription, days: i64) -> Option<
                             ui.add_space(2.0);
                             if button_sized(ui, "编辑", BtnKind::Outline, true, 28.0, 9.0, 12.0) {
                                 action = Some(CardAction::Edit(s.clone()));
+                            }
+                            // M10：DeepSeek 余额卡提供「Key」入口（API 直连，免开网页）
+                            if s.source == "deepseek" {
+                                ui.add_space(2.0);
+                                let key_label = if keys::get_api_key("deepseek").is_some() {
+                                    "Key ✓"
+                                } else {
+                                    "Key"
+                                };
+                                if button_sized(ui, key_label, BtnKind::SoftAccent, true, 28.0, 9.0, 12.0) {
+                                    action = Some(CardAction::ApiKey("deepseek".to_string()));
+                                }
                             }
                         });
                     } else {
@@ -2832,6 +3010,7 @@ impl eframe::App for GuiApp {
         self.form_modal(&ctx, &p);
         self.confirm_modal(&ctx, &p);
         self.rate_modal(&ctx, &p);
+        self.apikey_modal(&ctx, &p);
     }
 }
 

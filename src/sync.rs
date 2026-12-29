@@ -1,4 +1,4 @@
-//! 账号同步（M3 / M5a / M5b）：用 WebView2（wry）依次打开 ChatGPT 账单页、Google 订阅页、WorkBuddy「套餐与积分」页与 DeepSeek「用量信息」页，
+//! 账号同步（M3 / M5a / M5b / M10）：用 WebView2（wry）依次打开 ChatGPT 账单页、Google 订阅页、WorkBuddy「套餐与积分」页；DeepSeek 余额优先走官方 API 直连（M10），无 key / API 失败则回退打开 DeepSeek「用量信息」网页。
 //! 读取页面文字后用**纯函数**解析出套餐 / 到期(续订)日 / 价格 / 周期 / 自动续费，
 //! 再按 `source` 合并写回本地 `subscriptions.json`（保留用户备注、起始日与历史）。
 //!
@@ -44,6 +44,15 @@ pub const CHATGPT_URL: &str = "https://chatgpt.com/settings/billing";
 pub const GOOGLE_URL: &str = "https://myaccount.google.com/subscriptions";
 pub const WORKBUDDY_URL: &str = "https://www.workbuddy.cn/profile/plans-usage";
 pub const DEEPSEEK_URL: &str = "https://platform.deepseek.com/usage";
+pub const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
+/// API 超时（秒）。
+const API_TIMEOUT_SECS: u64 = 15;
+/// 同步窗口默认屏幕外位置（不抢前台不占屏幕；需要登录时 set_outer_position 移回）。
+const OFFSCREEN_X: f32 = -3400.0;
+const OFFSCREEN_Y: f32 = -2400.0;
+/// 屏幕内可见位置（需要用户操作时移回）。
+const ONSCREEN_X: f32 = 100.0;
+const ONSCREEN_Y: f32 = 100.0;
 /// 单页等待上限（秒）；可用 `COSTCRAFT_SYNC_TIMEOUT` 覆盖（调试/测试用，最小 5 秒）。
 const DEFAULT_TIMEOUT_SECS: u64 = 240;
 
@@ -81,6 +90,10 @@ pub struct ParsedSub {
     pub balance: Option<String>,
     /// 余额型：累计消费（可选，数值字符串）
     pub total_spent: Option<String>,
+    /// 余额型：赠送余额（M10，DeepSeek API）
+    pub balance_granted: Option<String>,
+    /// 余额型：充值余额（M10，DeepSeek API）
+    pub balance_topup: Option<String>,
     pub currency: String,
     pub cycle: Option<Cycle>,
     pub expire: String,
@@ -411,6 +424,8 @@ pub fn parse_chatgpt(text: &str) -> Result<ParsedSub, String> {
         service: "OpenAI".to_string(),
         balance: None,
         total_spent: None,
+        balance_granted: None,
+        balance_topup: None,
         plan,
         price,
         currency,
@@ -480,6 +495,8 @@ pub fn parse_google(text: &str) -> Result<ParsedSub, String> {
         service: "Google".to_string(),
         balance: None,
         total_spent: None,
+        balance_granted: None,
+        balance_topup: None,
         plan,
         price: None,
         currency: String::new(),
@@ -628,6 +645,8 @@ pub fn parse_workbuddy(text: &str) -> Result<ParsedSub, String> {
         service: "腾讯".to_string(),
         balance: None,
         total_spent: None,
+        balance_granted: None,
+        balance_topup: None,
         plan,
         price: None,
         currency: String::new(),
@@ -728,11 +747,142 @@ pub fn parse_deepseek(text: &str) -> Result<ParsedSub, String> {
         price: None,
         balance: Some(balance),
         total_spent,
+        balance_granted: None,
+        balance_topup: None,
         currency: currency.unwrap_or_default(),
         cycle: None,
         expire: String::new(),
         auto_renew: false,
     })
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek 官方余额 API（M10：优先于网页读取）
+// ---------------------------------------------------------------------------
+
+/// DeepSeek API 调用结果（纯函数返回值，便于单测）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApiOutcome {
+    /// 成功：余额 / 币种 / 赠送 / 充值 / is_available
+    Success {
+        balance: String,
+        currency: String,
+        granted: Option<String>,
+        topup: Option<String>,
+        is_available: bool,
+    },
+    /// 401 / 403 → key 无效，回退网页
+    AuthError,
+    /// 网络错误 / 5xx / 解析失败 → 回退网页
+    Fallback(String),
+}
+
+/// 解析 DeepSeek 余额 API 的 JSON 响应体（纯函数）。
+pub fn parse_deepseek_api(body: &str) -> Result<ApiOutcome, String> {
+    let v: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("JSON 解析失败: {}", e))?;
+    let is_available = v.get("is_available").and_then(|x| x.as_bool()).unwrap_or(true);
+    let infos = v
+        .get("balance_infos")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "balance_infos 缺失或不是数组".to_string())?;
+    if infos.is_empty() {
+        return Err("balance_infos 为空数组".to_string());
+    }
+    let entry = infos
+        .iter()
+        .find(|e| e.get("currency").and_then(|x| x.as_str()) == Some("CNY"))
+        .or_else(|| infos.first())
+        .ok_or_else(|| "balance_infos 空条目".to_string())?;
+    let balance = entry
+        .get("total_balance")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "total_balance 缺失".to_string())?
+        .to_string();
+    let currency = entry
+        .get("currency")
+        .and_then(|x| x.as_str())
+        .unwrap_or("CNY")
+        .to_string();
+    let granted = entry
+        .get("granted_balance")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let topup = entry
+        .get("topped_up_balance")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Ok(ApiOutcome::Success {
+        balance,
+        currency,
+        granted,
+        topup,
+        is_available,
+    })
+}
+
+/// 根据 HTTP 状态码 + 响应体判断 DeepSeek API 结果（纯函数，便于单测）。
+pub fn deepseek_api_outcome(status: u16, body: &str) -> ApiOutcome {
+    match status {
+        200 => match parse_deepseek_api(body) {
+            Ok(outcome) => outcome,
+            Err(e) => ApiOutcome::Fallback(format!("API 响应解析失败: {}", e)),
+        },
+        401 | 403 => ApiOutcome::AuthError,
+        code => ApiOutcome::Fallback(format!("HTTP {}", code)),
+    }
+}
+
+/// 尝试 DeepSeek API 余额查询（阻塞调用，超时 15s）。
+pub fn try_deepseek_api(api_key: &str) -> Result<ParsedSub, String> {
+    let url = std::env::var("DEEPSEEK_BALANCE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEEPSEEK_BALANCE_URL.to_string());
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(API_TIMEOUT_SECS))
+        .user_agent(&format!("costCraft/{}", env!("CARGO_PKG_VERSION")))
+        .build();
+    let resp = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", api_key))
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("HTTP 请求失败: {}", e))?;
+    let status = resp.status();
+    let body = resp.into_string().map_err(|e| format!("读取响应失败: {}", e))?;
+    match deepseek_api_outcome(status, &body) {
+        ApiOutcome::Success {
+            balance,
+            currency,
+            granted,
+            topup,
+            is_available,
+        } => {
+            let mut p = ParsedSub {
+                source: "deepseek".to_string(),
+                kind: "balance".to_string(),
+                name: "DeepSeek 余额".to_string(),
+                service: "DeepSeek".to_string(),
+                plan: String::new(),
+                price: None,
+                balance: Some(balance.clone()),
+                total_spent: None,
+                balance_granted: granted,
+                balance_topup: topup,
+                currency,
+                cycle: None,
+                expire: String::new(),
+                auto_renew: false,
+            };
+            if !is_available {
+                p.balance = Some("0.00".to_string());
+            }
+            Ok(p)
+        }
+        ApiOutcome::AuthError => Err("DeepSeek API Key 无效（已脱敏），本次改用网页读取".to_string()),
+        ApiOutcome::Fallback(reason) => Err(format!("DeepSeek API 回退网页: {}", reason)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -760,6 +910,12 @@ pub struct MergeOutcome {
     pub price: Option<String>,
     pub balance: Option<String>,
     pub total_spent: Option<String>,
+    /// 赠送余额（M10；仅余额型，摘要输出时展示）
+    #[allow(dead_code)]
+    pub balance_granted: Option<String>,
+    /// 充值余额（M10；仅余额型）
+    #[allow(dead_code)]
+    pub balance_topup: Option<String>,
     pub currency: String,
     pub cycle: Option<Cycle>,
 }
@@ -798,13 +954,23 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                     let old_total = s.total_spent.clone();
                     let old_currency = s.currency.clone();
                     let old_kind = s.kind.clone();
+                    let old_granted = s.balance_granted.clone();
+                    let old_topup = s.balance_topup.clone();
                     s.name = p.name.clone();
                     s.service = p.service.clone();
                     s.kind = "balance".to_string();
                     if p.balance.is_some() {
                         s.balance = p.balance.clone();
                     }
-                    s.total_spent = p.total_spent.clone();
+                    // 累计消费只在本次解析出值时覆盖（API 直连路径不带 total_spent，须保留旧值）
+                    if p.total_spent.is_some() {
+                        s.total_spent = p.total_spent.clone();
+                    }
+                    // 余额明细（赠金 / 充值余额）：API 直连与网页解析都可能给出
+                    if p.balance_granted.is_some() || p.balance_topup.is_some() {
+                        s.balance_granted = p.balance_granted.clone();
+                        s.balance_topup = p.balance_topup.clone();
+                    }
                     if !p.currency.is_empty() {
                         s.currency = p.currency.clone();
                     }
@@ -813,7 +979,9 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                         || old_balance != s.balance
                         || old_total != s.total_spent
                         || old_currency != s.currency
-                        || old_kind != s.kind;
+                        || old_kind != s.kind
+                        || old_granted != s.balance_granted
+                        || old_topup != s.balance_topup;
                     if changed {
                         s.updated_at = today.to_string();
                     }
@@ -832,6 +1000,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                         price: s.price.clone(),
                         balance: s.balance.clone(),
                         total_spent: s.total_spent.clone(),
+                        balance_granted: s.balance_granted.clone(),
+                        balance_topup: s.balance_topup.clone(),
                         currency: s.currency.clone(),
                         cycle: s.cycle,
                     });
@@ -911,6 +1081,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                     price: s.price.clone(),
                     balance: s.balance.clone(),
                     total_spent: s.total_spent.clone(),
+                    balance_granted: None,
+                    balance_topup: None,
                     currency: s.currency.clone(),
                     cycle: s.cycle,
                 });
@@ -933,6 +1105,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                         kind: "balance".to_string(),
                         balance: p.balance.clone(),
                         total_spent: p.total_spent.clone(),
+                        balance_granted: p.balance_granted.clone(),
+                        balance_topup: p.balance_topup.clone(),
                         plan: String::new(),
                         price: None,
                         currency: p.currency.clone(),
@@ -965,6 +1139,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                         },
                         balance: None,
                         total_spent: None,
+                        balance_granted: None,
+                        balance_topup: None,
                         plan: p.plan.clone(),
                         price: p.price.clone(),
                         currency: p.currency.clone(),
@@ -996,6 +1172,8 @@ pub fn apply_parsed(db: &mut Db, parsed: &[ParsedSub], today: &str) -> Vec<Merge
                     price: sub.price.clone(),
                     balance: sub.balance.clone(),
                     total_spent: sub.total_spent.clone(),
+                    balance_granted: sub.balance_granted.clone(),
+                    balance_topup: sub.balance_topup.clone(),
                     currency: sub.currency.clone(),
                     cycle: sub.cycle,
                 });
@@ -1137,6 +1315,8 @@ struct Shared {
     workbuddy_renav: bool,
     /// 登录后若落在 DeepSeek 其它页面，回到 /usage 再读一次（只做一次）
     deepseek_renav: bool,
+    /// M10：需要用户操作（登录页）→ 事件循环把窗口移回屏幕内
+    need_onscreen: bool,
 }
 
 fn chatgpt_login_like(url: &str, title: &str, text: &str) -> bool {
@@ -1288,7 +1468,7 @@ fn due_skip_line(last_ts: i64, last_at: &str, now_ts: i64) -> Option<String> {
 
 /// CLI `costCraft sync [--if-due|--auto]`：`if_due=true` 时先查 `last_sync_ts`，
 /// 距上次成功同步不足 24 小时直接打印「未到同步时间（上次 …），跳过」返回 0（不建窗口、不建 WebView）。
-pub fn run_cli_sync(if_due: bool) -> i32 {
+pub fn run_cli_sync(if_due: bool, show_window: bool) -> i32 {
     if if_due {
         let (last_ts, last_at) = match model::load_db() {
             Ok(db) => (db.last_sync_ts, db.last_sync_at),
@@ -1303,11 +1483,17 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
         }
     }
     let event_loop = EventLoop::new();
-    let window = match WindowBuilder::new()
+    let mut wb = WindowBuilder::new()
         .with_title("costCraft · 账号同步（正在打开 ChatGPT 账单页…）")
-        .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 800.0))
-        .build(&event_loop)
-    {
+        .with_inner_size(tao::dpi::LogicalSize::new(1100.0, 800.0));
+    if show_window {
+        // --show：强制窗口可见（屏幕内固定位置）
+        wb = wb.with_position(tao::dpi::LogicalPosition::new(ONSCREEN_X, ONSCREEN_Y));
+    } else {
+        // M10：默认屏幕外（不抢前台不占屏幕），需要登录时 set_outer_position 移回
+        wb = wb.with_position(tao::dpi::LogicalPosition::new(OFFSCREEN_X, OFFSCREEN_Y));
+    }
+    let window = match wb.build(&event_loop) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("[sync] 创建窗口失败: {}（本地数据未改动）", e);
@@ -1315,12 +1501,27 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
         }
     };
 
+    // M10：DeepSeek API 直连（在 WebView 之前尝试，成功则跳过 DeepSeek 网页读取）
+    let mut pre_deepseek: Option<ParsedSub> = None;
+    if let Some(key) = crate::keys::get_api_key("deepseek") {
+        println!("[sync] DeepSeek 检测到 API Key（keys.json），余额走官方 API 直连");
+        match try_deepseek_api(&key) {
+            Ok(p) => {
+                println!("[sync] 已解析 DeepSeek 余额（API 直连）：{}", one_line(&p));
+                pre_deepseek = Some(p);
+            }
+            Err(e) => {
+                println!("[sync] {}", e);
+            }
+        }
+    }
+
     let shared = Arc::new(Mutex::new(Shared {
         stage: Stage::ChatGpt,
         chatgpt: None,
         google: None,
         workbuddy: None,
-        deepseek: None,
+        deepseek: pre_deepseek.clone(),
         need_nav: None,
         status: "正在打开 ChatGPT 账单页…".to_string(),
         last_log_sig: String::new(),
@@ -1332,6 +1533,7 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
         chatgpt_renav: false,
         workbuddy_renav: false,
         deepseek_renav: false,
+    need_onscreen: false,
     }));
 
     // WebView2 用户数据目录候选（登录态跨进程持久、独立于用户日常浏览器）：
@@ -1401,6 +1603,7 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
                         st.chatgpt_stable_text = None;
                         if chatgpt_login_like(url, title, text) {
                             st.status = "请在窗口中登录 ChatGPT（登录后会自动读取）".to_string();
+st.need_onscreen = true;
                         } else if url.contains("chatgpt.com")
                             && !url.contains("/settings/billing")
                             && text.chars().count() > 200
@@ -1439,6 +1642,7 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
                         }
                     } else if google_login_like(url) {
                         st.status = "请在窗口中登录 Google（登录后会自动读取）".to_string();
+st.need_onscreen = true;
                     } else {
                         st.status = "正在打开 Google 订阅页…".to_string();
                     }
@@ -1453,9 +1657,16 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
                                 println!("[sync] 已解析 WorkBuddy 套餐与积分页：{}", one_line(&p));
                                 st.workbuddy = Some(p);
                                 st.workbuddy_stable_text = None;
-                                st.stage = Stage::DeepSeek;
-                                st.need_nav = Some(DEEPSEEK_URL);
-                                st.status = "正在打开 DeepSeek 用量页…".to_string();
+                                if st.deepseek.is_some() {
+                                    // M10：API 直连已成功，跳过 DeepSeek 网页
+                                    st.stage = Stage::Done;
+                                    st.status = "同步完成".to_string();
+                                } else {
+                                    // API 失败或无 key → 网页流程
+                                    st.stage = Stage::DeepSeek;
+                                    st.need_nav = Some(DEEPSEEK_URL);
+                                    st.status = "正在打开 DeepSeek 用量页…".to_string();
+                                }
                             } else {
                                 st.workbuddy_stable_text = Some(text.to_string());
                                 st.status = "正在确认 WorkBuddy 套餐与积分页内容…".to_string();
@@ -1466,6 +1677,7 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
                         }
                     } else if workbuddy_login_like(url, title, text) {
                         st.status = "请在窗口中登录 WorkBuddy（登录后会自动读取）".to_string();
+                        st.need_onscreen = true;
                     } else if wb_host && text.chars().count() > 200 && !st.workbuddy_renav {
                         // 登录后若落在 WorkBuddy 其它页面（如首页），回到「套餐与积分」再读一次
                         st.workbuddy_renav = true;
@@ -1497,6 +1709,8 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
                         }
                     } else if deepseek_login_like(url, title, text) {
                         st.status = "请在窗口中登录 DeepSeek（登录后会自动读取）".to_string();
+                        // M10：需要用户操作时移回屏幕内（不抢前台，只用 set_outer_position）
+st.need_onscreen = true;
                     } else if ds_host && text.chars().count() > 200 && !st.deepseek_renav {
                         // 登录后若落在 DeepSeek 其它页面，回到 /usage 再读一次
                         st.deepseek_renav = true;
@@ -1544,10 +1758,18 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
         println!("{}", f);
     }
     println!("[sync] 正在同步，请在窗口里完成登录（如已登录会自动读取并关闭）");
-    println!(
-        "[sync] 依次读取 ChatGPT 账单页（{}）、Google 订阅页（{}）、WorkBuddy 套餐与积分页（{}）与 DeepSeek 用量页（{}）",
-        CHATGPT_URL, GOOGLE_URL, WORKBUDDY_URL, DEEPSEEK_URL
-    );
+    let ds_api_ok = pre_deepseek.is_some();
+    if ds_api_ok {
+        println!(
+            "[sync] 依次读取 ChatGPT 账单页（{}）、Google 订阅页（{}）、WorkBuddy 套餐与积分页（{}）；DeepSeek 已通过 API 直连",
+            CHATGPT_URL, GOOGLE_URL, WORKBUDDY_URL
+        );
+    } else {
+        println!(
+            "[sync] 依次读取 ChatGPT 账单页（{}）、Google 订阅页（{}）、WorkBuddy 套餐与积分页（{}）与 DeepSeek 用量页（{}）",
+            CHATGPT_URL, GOOGLE_URL, WORKBUDDY_URL, DEEPSEEK_URL
+        );
+    }
 
     let timeout_secs = std::env::var("COSTCRAFT_SYNC_TIMEOUT")
         .ok()
@@ -1575,6 +1797,11 @@ pub fn run_cli_sync(if_due: bool) -> i32 {
                         *control_flow = ControlFlow::ExitWithCode(1);
                         return;
                     };
+                    // M10：需要用户操作（登录页）→ 窗口移回屏幕内（set_outer_position，不抢前台）
+                    if st.need_onscreen {
+                        st.need_onscreen = false;
+                        window.set_outer_position(tao::dpi::LogicalPosition::new(ONSCREEN_X, ONSCREEN_Y));
+                    }
                     if let Some(u) = st.need_nav.take() {
                         if let Err(e) = webview.load_url(u) {
                             st.error = Some(format!("打开 {} 失败: {}", u, e));
@@ -1952,6 +2179,8 @@ Google AI Plus
             kind: String::new(),
             balance: None,
             total_spent: None,
+            balance_granted: None,
+            balance_topup: None,
             created_at: "2027-01-01".into(),
             updated_at: "2027-01-01".into(),
             history: vec![RenewRecord {
@@ -1979,6 +2208,8 @@ Google AI Plus
             kind: String::new(),
             balance: None,
             total_spent: None,
+            balance_granted: None,
+            balance_topup: None,
             created_at: "2027-01-01".into(),
             updated_at: "2027-01-01".into(),
             history: Vec::new(),
@@ -2283,6 +2514,66 @@ Google AI Plus
             outcome_line(&out3[0]),
             "#1 DeepSeek · DeepSeek 余额 · 余额 ¥1000.00 CNY · 累计消费 ¥9000.00 CNY · 更新"
         );
+    }
+
+    #[test]
+    fn merge_deepseek_api_path_preserves_total_spent_and_writes_details() {
+        // M10：API 直连路径的 ParsedSub（无 total_spent，带赠金/充值余额明细）
+        let api_parsed = ParsedSub {
+            source: "deepseek".into(),
+            kind: "balance".into(),
+            name: "DeepSeek 余额".into(),
+            service: "DeepSeek".into(),
+            plan: String::new(),
+            price: None,
+            balance: Some("110.00".into()),
+            total_spent: None, // API /user/balance 不返回累计消费
+            balance_granted: Some("10.00".into()),
+            balance_topup: Some("100.00".into()),
+            currency: "CNY".into(),
+            cycle: None,
+            expire: String::new(),
+            auto_renew: false,
+        };
+        let mut db = Db::default();
+        // 第一次：新建（明细随记录写入）
+        let out = apply_parsed(&mut db, &[api_parsed.clone()], "2026-12-29");
+        assert_eq!(out[0].action, MergeAction::Added);
+        assert_eq!(db.subscriptions[0].balance.as_deref(), Some("110.00"));
+        assert_eq!(db.subscriptions[0].balance_granted.as_deref(), Some("10.00"));
+        assert_eq!(db.subscriptions[0].balance_topup.as_deref(), Some("100.00"));
+        assert_eq!(out[0].balance_granted.as_deref(), Some("10.00"));
+        assert_eq!(out[0].balance_topup.as_deref(), Some("100.00"));
+        // 第二次（模拟 API key 后配的网页同步历史）：库里已有累计消费，API 路径不得抹掉
+        db.subscriptions[0].total_spent = Some("500.00".into());
+        let out2 = apply_parsed(&mut db, &[api_parsed], "2026-12-30");
+        assert_eq!(out2[0].action, MergeAction::Unchanged);
+        assert_eq!(
+            db.subscriptions[0].total_spent.as_deref(),
+            Some("500.00"),
+            "API 直连不带 total_spent，必须保留旧值"
+        );
+        assert_eq!(db.subscriptions[0].balance_granted.as_deref(), Some("10.00"));
+        // 幂等：同值再同步 → Unchanged（含明细字段）
+        let api_again = ParsedSub {
+            source: "deepseek".into(),
+            kind: "balance".into(),
+            name: "DeepSeek 余额".into(),
+            service: "DeepSeek".into(),
+            plan: String::new(),
+            price: None,
+            balance: Some("110.00".into()),
+            total_spent: None,
+            balance_granted: Some("10.00".into()),
+            balance_topup: Some("100.00".into()),
+            currency: "CNY".into(),
+            cycle: None,
+            expire: String::new(),
+            auto_renew: false,
+        };
+        let out3 = apply_parsed(&mut db, &[api_again], "2026-12-31");
+        assert_eq!(out3[0].action, MergeAction::Unchanged);
+        assert_eq!(db.subscriptions[0].total_spent.as_deref(), Some("500.00"));
     }
 
     #[test]

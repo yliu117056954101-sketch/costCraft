@@ -75,6 +75,14 @@ pub struct Subscription {
     /// 余额型：累计消费（可选，数值字符串；订阅型为 None）
     #[serde(default)]
     pub total_spent: Option<String>,
+    /// 余额型：赠送余额（M10 新增，DeepSeek API granted_balance；可选；GUI 余额卡片与 `show` 读取）
+    #[serde(default)]
+    #[allow(dead_code)] // 字段由 sync 写入、GUI/CLI 读取——编译器因条件路径误报
+    pub balance_granted: Option<String>,
+    /// 余额型：充值余额（M10 新增，DeepSeek API topped_up_balance；可选；GUI 余额卡片与 `show` 读取）
+    #[serde(default)]
+    #[allow(dead_code)] // 字段由 sync 写入、GUI/CLI 读取——编译器因条件路径误报
+    pub balance_topup: Option<String>,
     #[serde(default)]
     pub plan: String,
     /// 原始价格字符串（仅记录；M1 不做花费计算）
@@ -454,6 +462,8 @@ mod tests {
             kind: String::new(),
             balance: None,
             total_spent: None,
+            balance_granted: None,
+            balance_topup: None,
             plan: "Plus".into(),
             price: Some("20.00".into()),
             currency: "USD".into(),

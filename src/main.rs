@@ -12,6 +12,7 @@
 mod cost;
 mod date;
 mod gui;
+mod keys;
 mod model;
 mod sync;
 mod webprobe;
@@ -130,6 +131,7 @@ fn main() {
         "sync" => cmd_sync(&args[1..]),
         "cost" => cmd_cost(&args[1..]),
         "rate" => cmd_rate(&args[1..]),
+        "key" => cmd_key(&args[1..]),
         "help" | "-h" | "--help" => {
             print_help();
             0
@@ -171,6 +173,9 @@ fn print_help() {
                                 --trend N / --forecast M（默认 6+6）：月度支出趋势——近 N 个月实际支出
                                 与未来 M 个月预计支出（按当前周期与汇率推算，自动续费假设；
                                 余额型与一次性不计入；缺汇率币种排除并提示）
+  costCraft key set <服务> <key>  设置 API Key（如 key set deepseek sk-...）
+  costCraft key clear <服务>      清除 API Key
+  costCraft key list              列出已配置 / 未配置（不回显明文）
   costCraft rate list             列出汇率表（币种 / 定点汇率 / 生效日期 / 来源）
   costCraft rate set <CUR> <定点值> [--as-of YYYY-MM-DD] [--source manual]
                                 设置某币种兑人民币汇率（定点字符串，4 位小数，如 7.1000）
@@ -510,6 +515,8 @@ fn cmd_add(args: &[String]) -> i32 {
         kind: String::new(),
         balance: None,
         total_spent: None,
+        balance_granted: None,
+        balance_topup: None,
         plan,
         price,
         currency,
@@ -657,16 +664,18 @@ fn cmd_list(args: &[String], only_due: bool) -> i32 {
 /// `costCraft sync [--if-due|--auto]`：手动 sync 强制跑；带 `--if-due`/`--auto` 时距上次成功同步不足 24h 直接跳过（返回 0）。
 fn cmd_sync(args: &[String]) -> i32 {
     let mut if_due = false;
+    let mut show_window = false;
     for a in args {
         match a.as_str() {
             "--if-due" | "--auto" => if_due = true,
+            "--show" => show_window = true,
             other => {
                 eprintln!("未知参数: {}（用法: costCraft sync [--if-due|--auto]）", other);
                 return 2;
             }
         }
     }
-    sync::run_cli_sync(if_due)
+    sync::run_cli_sync(if_due, show_window)
 }
 
 fn cmd_renew(args: &[String]) -> i32 {
@@ -821,6 +830,12 @@ fn cmd_show(args: &[String]) -> i32 {
         if let Some(ts) = &s.total_spent {
             println!("累计消费: {}", money_text(ts, &s.currency));
         }
+        if let Some(g) = &s.balance_granted {
+            println!("赠送余额: {}", money_text(g, &s.currency));
+        }
+        if let Some(t) = &s.balance_topup {
+            println!("充值余额: {}", money_text(t, &s.currency));
+        }
         println!("最后同步: {}", s.updated_at);
         if !s.note.is_empty() {
             println!("备注:     {}", s.note);
@@ -885,6 +900,66 @@ fn print_history(history: &[RenewRecord]) {
             line.push_str(&format!("  ({})", h.note));
         }
         println!("{}", line);
+    }
+}
+
+/// `costCraft key <set|clear|list>`：管理 API Key 凭据（M10）。
+fn cmd_key(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft key <set|clear|list> [服务] [key]");
+        eprintln!("  key set deepseek sk-...    设置 DeepSeek API Key");
+        eprintln!("  key clear deepseek          清除 DeepSeek API Key");
+        eprintln!("  key list                    列出已配置 / 未配置（不回显明文）");
+        return 2;
+    }
+    let action = args[0].as_str();
+    match action {
+        "set" => {
+            if args.len() < 3 {
+                eprintln!("用法: costCraft key set <服务> <key>（key 需以 sk- 开头）");
+                return 2;
+            }
+            let service = args[1].as_str();
+            let key = args[2].as_str();
+            if !key.starts_with("sk-") || key.len() <= 10 {
+                eprintln!("API Key 需以 sk- 开头且长度 > 10");
+                return 2;
+            }
+            match keys::set_api_key(service, key) {
+                Ok(p) => println!("已设置 {} API Key（{}）→ {}", service, keys::mask_key(key), p.display()),
+                Err(e) => eprintln!("{}", e),
+            }
+            0
+        }
+        "clear" => {
+            if args.len() < 2 {
+                eprintln!("用法: costCraft key clear <服务>");
+                return 2;
+            }
+            let service = args[1].as_str();
+            match keys::clear_api_key(service) {
+                Ok(p) => println!("已清除 {} API Key → {}", service, p.display()),
+                Err(e) => eprintln!("{}", e),
+            }
+            0
+        }
+        "list" => {
+            let path = keys::keys_path();
+            println!("API Key 存储文件: {}", path.display());
+            let store = keys::load_keys().unwrap_or_default();
+            for svc in ["deepseek"] {
+                match store.as_ref().and_then(|st| st.keys.get(&keys::api_key_json_name(svc))) {
+                    Some(k) => println!("  {}: 已配置（{}）", svc, keys::mask_key(k)),
+                    None => println!("  {}: 未配置", svc),
+                }
+            }
+            println!("注：key 明文本机存储（{}），不入 git、不回显、不上传。", path.display());
+            0
+        }
+        _ => {
+            eprintln!("未知操作: {}（支持 set / clear / list）", action);
+            2
+        }
     }
 }
 

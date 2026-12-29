@@ -45,7 +45,7 @@
 - **KPI 统计卡（可点击筛选）**：6 张——全部记录 / 已过期 / 今天到期 / 临期 ≤7 天 / 正常 / 余额（v0.6.0 新增，青绿色，数值 = 余额型记录条数），色点 + 小标签 + 大号粗体数字；点卡片直接切换下方筛选（选中项主色描边 + 浅底），与分段控件联动。前 5 张的订阅四态计数不含余额型。
 - **工具行**：左侧分段筛选（全部 / 已过期 / 今天到期 / 临期 / 正常 / 余额，选中白底 + 主色粗体字）；中间搜索框按名称 / 服务商 / 套餐 / 备注即时过滤（带 × 清除）；右侧「N 条」+「今天 YYYY-MM-DD」。
 - **记录卡片（订阅型）**：左侧状态色头像块（服务商首字母/首字）+ 名称（粗体）+ 状态徽章；第二行 meta 改灰底 chips（服务商 / 套餐 / 周期 / 价格+币种 / 自动续费·不自动续费）；备注单独一行；右侧「到期日」标签 + 彩色日期 + 倒计时胶囊（还有 N 天 / 已过 N 天 / 今天到期）+「续费（浅主色底）/ 编辑（描边）/ 删除（描边，悬停变红）」按钮组；卡片悬停时主色描边微亮。
-- **记录卡片（余额型，DeepSeek 等）**：左侧青绿色「¥」头像块 + 名称（如 `DeepSeek 余额`）+ 青绿色「余额」徽章；chips 为 `DeepSeek` / `充值余额` / `最后同步 YYYY-MM-DD`；备注单独一行；右侧不显示到期日/倒计时——小标签「充值余额」+ 大号粗体青绿色 `¥<余额> CNY` + 小字 `累计消费 ¥<累计> CNY`（无则不显示），操作按钮只有 `编辑` / `删除`（无「续费」）。「全部」里余额型排在列表底部（订阅型按剩余天数升序在前）；点「余额」KPI 或分段「余额」只看余额型。编辑余额型为简化弹窗（只可改名称 / 服务商 / 备注，余额与累计消费由同步更新）。
+- **记录卡片（余额型，DeepSeek 等）**：左侧青绿色「¥」头像块 + 名称（如 `DeepSeek 余额`）+ 青绿色「余额」徽章；chips 为 `DeepSeek` / `充值余额` / `最后同步 YYYY-MM-DD`；备注单独一行；右侧不显示到期日/倒计时——小标签「充值余额」+ 大号粗体青绿色 `¥<余额> CNY` + 小字 `累计消费 ¥<累计> CNY`（无则不显示），操作按钮只有 `编辑` / `删除`（无「续费」；DeepSeek 卡额外有 `Key` / `Key ✓` 按钮——打开 API Key 设置弹窗（v0.10.0），已配置时显示对勾）。「全部」里余额型排在列表底部（订阅型按剩余天数升序在前）；点「余额」KPI 或分段「余额」只看余额型。编辑余额型为简化弹窗（只可改名称 / 服务商 / 备注，余额与累计消费由同步更新）。
 - **花费视图（M7 / M8）**：4 张 KPI 卡（总月均 / 总年化 / 累计已花费 / 缺汇率记录）+ 按服务占比条 + **「支出趋势」柱状图（M8：近 6 个月实际 = 主色实心条，未来 6 个月预计 = 浅色描边条，柱顶千分位金额，hover 精确值，x 轴 `YY-MM` 短标签，图下口径说明）** + 逐条明细表 + 余额型单列 + 汇率表编辑弹窗。
 - **弹窗**：遮罩（墨色半透明）+ 圆角 16 白卡 + 阴影；新增/编辑订阅为「标签在上、输入在下」两列网格（名称* 服务商 / 套餐 价格+币种 / 计费周期 起始日 / 到期日* 自动续费开关 / 备注整行），余额型编辑为「编辑余额记录」简化表单（名称* 服务商 / 备注）；右上 × 关闭，校验错误为浅红底小条，底部右对齐 `取消` / `保存`；删除确认为同风格卡片 + 红色实底「确认删除」。`Esc` 或点遮罩可关闭弹窗。
 - **Toast**：右下角浮动胶囊（绿点成功 / 红点失败 + 文案），不占布局不顶动内容，约 4 秒自动消失；同步进度/结果同样走 Toast。
@@ -53,7 +53,8 @@
 - **自动同步（M6，v0.7.0）**：桌面端启动后先查一次（`last_sync_ts == 0` 或距今 ≥ 24h 视为到期）；保持打开时约每 60 秒检查一次（`request_repaint_after` 定时唤醒，不忙等、不阻塞事件循环），开着过 24h 也会自动刷一次。触发时走与手动「同步账号」完全相同的子进程 `costCraft sync` 流程（WebView 窗口照常出现；登录失效就停在登录页等用户登录）；toast 用自动语义「已自动同步：共 N 条（…）」/「自动同步失败：…」。已有同步在跑时不重复触发；**自动同步失败后本次运行内至少 30 分钟不再自动重试**（手动点「同步账号」不受冷却限制，成功后清除冷却）。`COSTCRAFT_GUI_PREVIEW` 环境变量存在（截图/演示模式）时不自动触发。同步成功后顶栏「上次同步」与列表自动刷新。
 - 窗口从别的应用切回时自动重读本地数据；桌面端与 CLI 共用同一份 `subscriptions.json`。界面预览见 `assets/preview_main.png`（合成测试数据截图）。
 
-**同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，**依次打开四家页面**——ChatGPT 账单页（`https://chatgpt.com/settings/billing`）→ Google 订阅页（`https://myaccount.google.com/subscriptions`）→ WorkBuddy 个人中心「套餐与积分」页（`https://www.workbuddy.cn/profile/plans-usage`，v0.5.0 新增）→ DeepSeek 开放平台「用量信息」页（`https://platform.deepseek.com/usage`，v0.6.0 新增，余额型），每页文本稳定且解析成功才进入下一页，读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
+**同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，**依次打开四家页面**——ChatGPT 账单页（`https://chatgpt.com/settings/billing`）→ Google 订阅页（`https://myaccount.google.com/subscriptions`）→ WorkBuddy 个人中心「套餐与积分」页（`https://www.workbuddy.cn/profile/plans-usage`，v0.5.0 新增）→ DeepSeek（v0.10.0 起优先走官方 API 直连，见「四·补3」；未配置 API Key 或 Key 无效时仍打开 `https://platform.deepseek.com/usage` 余额型网页），每页文本稳定且解析成功才进入下一页，读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
+- **静默同步（v0.10.0）**：同步窗口默认开在**屏幕外**（`-3400,-2400`，不抢前台不占屏幕），登录态有效时全程无感读数并自动关窗；只有遇到未登录/登录失效需要用户操作时，窗口才移回屏幕内（`set_outer_position`，不抢前台焦点）等待登录。`sync --show` 可强制窗口显示在屏幕内（调试用）。
 - 首次使用需在弹出窗口里自己登录一次（ChatGPT / Google / WorkBuddy / DeepSeek 各自一次；密码/验证码不经过程序；DeepSeek 未登录会跳 `/sign_in`，窗口里登录后自动回 `/usage`）；登录态存于 WebView2 用户数据目录（独立于日常浏览器，跨进程复用，无需重复登录）。默认位置 `%LOCALAPPDATA%\costCraft\web`（本地缓存，不放 Roaming——实测 `%APPDATA%\Roaming\costCraft\web` 会报 `0x800700AA 请求的资源在使用中`），第一候选创建失败时自动回退到 `<exe目录>\costCraft-data\web`；设了 `COSTCRAFT_DATA_DIR` 时只有 `<数据目录>\web`。
 - 解析内容：
   - **ChatGPT**：套餐名（Plus / Pro / Go / Team / Business / Enterprise / Free）、到期或续订日期、是否自动续费、最近一笔已支付金额与币种、计费周期（由已支付日期与到期日推算）。
@@ -83,12 +84,18 @@ costCraft renew <id> [--to <YYYY-MM-DD>] [--note <备注>]
 costCraft show <id>           查看单条记录（含续费历史）
 costCraft remove <id>         删除记录
 costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-costCraft sync [--if-due] [--auto]
-                              同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
-                              WorkBuddy 套餐与积分页、DeepSeek 用量页（余额型）
-                              （已登录会自动读取并关闭；首次需在窗口里登录一次）
+costCraft sync [--if-due] [--auto] [--show]
+                              同步账号：窗口默认屏幕外静默读取（需要登录时移回屏幕内），
+                              依次读取 ChatGPT 账单页、Google 订阅页、WorkBuddy 套餐与积分页；
+                              DeepSeek 余额优先走官方 API 直连（配置了 API Key 时不开网页），
+                              未配置/Key 无效自动回退网页读取（已登录会自动读取并关闭）
                               --if-due / --auto：距上次成功同步不足 24 小时则直接打印
                               「未到同步时间（上次 …），跳过」并返回 0（不弹窗、不建 WebView）
+costCraft key <set|clear|list>
+                              API Key 凭据管理（本机 keys.json，脱敏展示，不回显明文）
+                              key set deepseek sk-...    设置 DeepSeek API Key（需 sk- 开头）
+                              key clear deepseek         清除 DeepSeek API Key
+                              key list                   列出已配置 / 未配置（脱敏）
 costCraft cost [--by-month] [--trend N] [--forecast M]
                               花费报表：多币种统一折算成人民币（CNY）
                               总月均 / 总年化 / 累计已花费（保守口径）/ 按币种 / 按服务占比 / 逐条明细
@@ -134,7 +141,7 @@ costCraft sync
   - 读（`load_db`）：在候选目录里找存在的 `subscriptions.json`，取 mtime 最新的一份（同 mtime 取靠前候选）；都不存在 → 空库；
   - 写（`save_db`）：按候选顺序尝试（建目录 → 写临时文件 → rename 原子替换），第一个成功的落盘并在 `sync` 输出里打印**实际写入路径**；全失败才报错。
   - 内含个人价格/订阅信息，**不入 git**（`deliverables/costCraft-data/` 与 `backup/*.exe` 均已 gitignore）。
-- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|editbal|confirm|toast|toast_err|formerr|cost|cost_rate` 启动即打开对应弹窗/Toast/表单错误态/花费视图/汇率编辑弹窗（**存在该环境变量即禁用自动同步**，截图/演示用），`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
+- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|editbal|confirm|toast|toast_err|formerr|cost|cost_rate|apikey` 启动即打开对应弹窗/Toast/表单错误态/花费视图/汇率编辑弹窗/API Key 设置弹窗（**存在该环境变量即禁用自动同步**，截图/演示用），`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
 - **样例**：`data/subscriptions.example.json`（虚构数据，入库作 fixture）：3 条（ChatGPT Plus 月付自动续、Gemini Advanced 月付已取消续费、Claude Pro 年付）；`data/rates.example.json`（虚构汇率表，入库作 fixture）：USD `7.1000` / PHP `0.1280`。**真实汇率表不入库**（`.gitignore` 已排除 `/data/rates*.json`，保留 `!data/rates.example.json`）。
 
 ## 四、数据模型（`subscriptions.json` v1）
@@ -290,6 +297,16 @@ costCraft rate rm <CUR>         删除某币种汇率
 
 **截图验收办法（不占鼠标、不抢前台）**：用 `COSTCRAFT_DATA_DIR=<合成数据目录>` + `COSTCRAFT_TODAY` 启动 GUI（可叠加上述 `COSTCRAFT_GUI_PREVIEW`/`COSTCRAFT_GUI_QUERY`），用 Win32 `PrintWindow(hwnd, hdc, 2 /*PW_RENDERFULLCONTENT*/)` 截取窗口位图（glow/OpenGL 窗口对 `WM_PRINT` 无效，必须 `PrintWindow`），按窗口 PID 找窗口并 `PostMessage(WM_CLOSE)` 关闭；截图与测试数据放 `data/private/gui-m4/`、`data/private/gui-m5b/`、`data/private/gui-m6/`、`data/private/cost-m8/`（gitignored），仅主界面预览压缩后放 `assets/preview_main.png` 入库。
 
+## 四·补3、M10 让同步更省事（DeepSeek API 直连 + 静默同步，v0.10.0）
+
+> 回应老大诉求「最好只登录一次、能持续很长时间、不用再登录、或开页面」。代码位置：`src/keys.rs`（凭据存储）、`src/sync.rs` 的 `try_deepseek_api` / `deepseek_api_outcome`、`src/gui.rs` 的 `apikey_modal`。
+
+- **DeepSeek API 直连**：配置 API Key 后，`sync` 在建 WebView 窗口**之前**先调官方接口 `GET https://api.deepseek.com/user/balance`（`Authorization: Bearer <key>`，15 秒超时）：成功 → 直接解析 `balance_infos[].total_balance / granted_balance / topped_up_balance / currency / is_available` 写库，**DeepSeek 阶段完全不开网页**（其余三家照常走网页；全部解析成功才更新 `last_sync_*`）；Key 无效（401/403）或接口异常 → 自动回退原有网页流程，行为与 v0.6.0 一致。`is_available=false` 时余额按 `0.00` 记录。
+- **合并规则（v0.10.0 修）**：API 直连路径不带「累计消费」，合并时**保留库里已有的 `total_spent`**（只在网页解析出值时覆盖）；赠金/充值余额明细写入 `balance_granted / balance_topup` 并参与「未变」判定（幂等）。
+- **凭据存储**：`<数据目录>\keys.json`（`{"version":1,"keys":{"deepseek_api_key":"sk-…"}}`，JSON 键名固定 `<service>_api_key`），原子写（tmp→rename）；不入 git、不上传；CLI 与 GUI 一律**脱敏展示**（`sk-TE…2345`），任何日志/报错不回显明文。CLI：`costCraft key set deepseek sk-…` / `key clear deepseek` / `key list`；GUI：DeepSeek 余额卡 `Key` 按钮 → 设置弹窗（密码框输入 + 已存 key 脱敏提示 + 保存/清除已存/取消，保存后按钮变 `Key ✓`）。
+- **静默同步**：`sync` 窗口默认开在屏幕外（`LogicalPosition(-3400,-2400)`），登录态有效时全程无感（不抢前台、不占屏幕），读完自动关窗；`need_onscreen` 置位（任一家未登录/需要操作）时把窗口移回屏幕内 `(100,100)` 等待登录——即「登录一次、之后长时间无感同步」。`--show` 强制屏幕内（调试）。
+- **已知限制**：API Key 在本机明文存于 `keys.json`（个人电脑、数据目录与订阅数据同级别敏感，均已 gitignore）；DeepSeek 官方接口同样有约 5 分钟延迟；其余三家仍需网页登录态（WebView2 profile 持久化），暂无官方账单 API。
+
 ## 六、边界、已知限制与风险
 
 1. **数据敏感**：订阅记录、价格、到期日只存本机；`data/subscriptions*.json`、`data/private/` 被 `.gitignore` 排除；日志与终端输出不打印邮箱/姓名/地址/卡号等页面内容；账号同步只读取**当前登录账号可见的订阅页文字**，不代管账号密码、不保存页面文本（`--web-probe` 调试探针除外，落盘仅在本地 `data/private`）。
@@ -325,4 +342,6 @@ costCraft rate rm <CUR>         删除某币种汇率
 - [x] M7 花费计算 · 多币种统一折算 CNY（2026-12-29，v0.8.0）：新增 `src/cost.rs`（M7 花费计算：汇率表 `rates.json` 读写（定点字符串 4 位小数，`"7.1000"` → 整数 71000，**禁止 f64**）、`parse_price_cents`/`parse_rate_fixed`/`round_div_half_up`/`convert_cents` 整数分运算、`monthly_cny`/`annual_cny`/`spent_cny`/`totals`/`analyze` 纯函数、`completed_cycles` 按 `date::add_months` 锚定起始日日号推进数出已完成整周期数、`effective_end` 对 `auto_renew=false` 的记录按 `expire` 截断、`monthly_breakdown` 近 6 个月折合支出）；CLI `cost`（总月均/总年化/累计已花费 + 按币种 + 按服务占比 + 逐条明细 + 缺汇率/缺价格提示）与 `rate list|set|rm`（校验 3 位大写字母、值 > 0、as_of 合法日期）；桌面端顶栏「订阅 \| 花费」两段切换 + 花费视图（4 张 KPI 卡 + 按服务占比条形 + 逐条明细表 + 余额型「按需充值 · 不计入月均」块 + 汇率表小节与「编辑汇率」弹窗，写 `rates.json`）；`.gitignore` 排除 `/data/rates*.json` 并保留 `!data/rates.example.json`（样例入库：USD 7.1000 / PHP 0.1280）。`cargo test` 50 项全过（新增 17 项：定点解析与非法值、价格千分位与进位、月均/年化按周期、一次性与余额型排除、缺汇率排除并报出、基准币种免维护、明细之和 = 总额、累计口径边界（起始日 = 今天 → 0 / 整 1 周期 / 跨年 / 闰年 2-28→3-1 / 1-31 锚定 / expire 截断 / 无起始日不计 / 年费按月均×周期）、汇率表读写往返与坏文件报错、老 `subscriptions.json` 不受影响、服务占比与月度分布）；debug/release 零告警；e2e（合成数据 `data/private/cost-m7`：USD 月付 20.00 + CNY 年付 1200.00 + PHP 月付 500.00 + 一次性 99.00 USD + DeepSeek 余额型，`rates.json` USD 7.1000 / PHP 0.1280，`COSTCRAFT_TODAY=2026-12-29`）：`cost` 实测总月均 ¥306.00、总年化 ¥3,672.00、累计已花费 ¥1,342.00（与手算一致：142 + 100 + 64 / ×12 / 142 + 1200 + 0），按币种、按服务占比、逐条明细与余额型单列均正确；移走 `rates.json` 后仅 CNY 计入且提示「⚠ 缺汇率：PHP、USD」，删掉 PHP 汇率后总月均降为 ¥242.00 并提示「⚠ 缺汇率：PHP」；`rate set/list/rm` 往返正常；`cost --by-month` 近 6 个月 2026-12 = ¥1,342.00；GUI 合成数据截图 `shot_cost.png`（4 卡 + 占比条 + 明细 + 汇率区）、`shot_cost_min.png`（820 宽不挤）、`shot_rate_edit.png`（汇率编辑弹窗）逐张 ViewImage 自检通过（无缺字方框、金额右对齐小数点对齐、弹窗不截断）；未动真实 `%APPDATA%\costCraft\subscriptions.json` / `deliverables\costCraft-data\` / `%APPDATA%\costCraft\rates.json`；release exe 7,598,592 B（sha256 `5e4e9321…`，FileVersion 0.8.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 输出 v0.8.0，release `sync --if-due`「未到同步时间（上次 2026-12-29 15:50），跳过」rc=0
 - [x] M8 月度支出趋势报表（2026-12-29，v0.9.0）：`src/cost.rs` 新增 `TrendSeries` 与 `monthly_series(subs, rates, today, past_months, future_months)` 纯函数（近 N 月实际 + 未来 M 月预计；扣费月 = `add_months(起始日, k×周期月数, anchor_day)`，k=0 起始当月即扣；实际 ≤ today 且取消续费到 expire 截断；预计按当前周期持续、取消续费 ≤ expire；once/余额型不计入；缺汇率币种排除并汇总）；`src/main.rs`：`cost` 增 `--trend N`（默认 6）与 `--forecast M`（默认 6）参数（支持 `--flag value` 与 `--flag=value`），报表追加「近 N 个月实际支出」与「未来 M 个月预计支出」两段 + 缺汇率提示，help 更新；`src/gui.rs`：花费视图在「按服务占比」与「逐条明细」之间新增「支出趋势」柱状图（实际主色实心条 / 预计浅色描边条、柱顶千分位金额、x 轴 `YY-MM` 短标签、hover 精确值、图例与口径说明、最多 12 根、960/820 宽均不挤压）。`cargo test` 57 项全过（新增 7 项：monthly 跨月跨年、quarterly/yearly/once/余额型排除、取消续费 expire 截断（已过/未来两种）、start=今天与扣费日=今天、闰年 2/29 与月末夹取、缺汇率排除、跨记录可加性）；`cost --trend 6 --forecast 6`（合成数据 `data/private/cost-m8`：USD 月付 2026-06-05 / CNY 年付 2026-01-10 / PHP 月付 2026-11-20 / 一次性 / 余额型 / EUR 缺汇率）实测「近 6 月 = ¥142.00×4 + ¥267.71×2；未来 6 月 = ¥755.71 + ¥267.71×5」，与手算一致（USD 20×7.1=142.00；PHP 500.00×0.128=125.71；142+125.71=267.71；2027-01=142+488+125.71=755.71）；`rate set/list` 回归通过；GUI 截图 `shot_trend.png`（960）/`shot_trend_min.png`（820×920 高窗口）核对 12 根柱、标签/金额可读、实际与预计颜色区分明显、820 宽不挤压；release exe 7,618,048 B（sha256 `5e13806b…`，FileVersion 0.9.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 输出 v0.9.0，release `cost --trend` 与 debug 一致，`sync --if-due`（last_sync 新鲜）跳过 rc=0
 - [x] M7.1 修复分段控件 interact id 撞车（2026-12-29，v0.9.1）：egui 0.38 匿名子 Ui 的 scope_id 全是父 scope_id + `"child"`，顶栏「订阅/花费」切换与下方筛选行的 `segmented` interact id 撞车致「花费」不可点；修复 = `segmented` 增 `id_salt` 参数、`segment_id(scope_id, salt, i)` 纯函数、两调用点分别传 `"view_toggle"`/`"filter_seg"`；`cargo test` 60 项全过（新增 3 项 id 唯一性/不 panic/同 Ui 不同 id）；release exe 7,618,048 B（sha256 `79d94478…`，FileVersion 0.9.1.0）；旧 0.9.0 被运行中窗口占用 Move 到 `backup/costCraft-v0.9.0.exe`
-- [ ] M9（待定）提醒通知 / 托盘等（按需）
+- [x] M9 发布 GitHub（2026-12-29，v0.9.0）：隐私脱敏（真实订阅金额/日期/用户名路径 → 虚构值）后推送 GitHub 并发 Release（详见 `memory/MEMORY.md` 留痕）
+- [x] M10 让同步更省事（2026-12-29，v0.10.0）：见「四·补3」——DeepSeek 官方 API 余额直连（`src/keys.rs` 凭据存储 + `key set/clear/list` CLI + GUI `Key` 按钮/`apikey` 弹窗，Key 无效自动回退网页）、静默同步（窗口默认屏幕外 `-3400,-2400`，需要登录才移回屏幕内）、合并规则修复（API 路径保留 `total_spent`、写 `balance_granted/balance_topup` 且幂等）；`cargo test` 64 项全过；e2e mock（本地 mock 200 → API 直连不开 DeepSeek 网页、余额/赠金/充值入库且累计消费保留；mock 401 → 自动回退网页流程）
+- [ ] M11（待定）提醒通知 / 托盘等（按需）

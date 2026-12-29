@@ -992,6 +992,8 @@ mod tests {
             kind: String::new(),
             balance: None,
             total_spent: None,
+            balance_granted: None,
+            balance_topup: None,
             plan: String::new(),
             price: price.map(|s| s.to_string()),
             currency: currency.into(),

@@ -277,3 +277,22 @@
 - **根因（大管家只读定位）**：egui 0.38 里匿名子 Ui 的 `scope_id` 全是父 scope_id + `"child"`（`Ui::new_child` 默认 `IdSource::Child("child")`，不区分位置），顶栏「订阅/花费」切换（`allocate_ui_with_layout` 直接子 Ui）与下方筛选行（同样匿名子 Ui）拿到**相同的 scope_id**，`("seg", i)` 的 interact id 在两处撞车——点「花费」的点击被 id 相同的另一控件吞掉。
 - **修复**：`segmented` 增加参数 `id_salt: &str`，interact id 改为 `segment_id(ui.scope_id(), id_salt, i)`（抽成纯函数便于单测）；两个调用点分别传 `"view_toggle"` / `"filter_seg"`；全文件唯一 `ui.interact` 调用，无同类撞车。
 - **验证**：`cargo test` 60/60（57 + 新 3：`segment_id_uniqueness_across_salts`、`segmented_two_calls_different_salts_no_panic`、`segmented_ids_differ_in_same_ui`——后者在 `egui::__run_test_ui` 里验证同 scope 不同 salt 的 interact id 互不相同）；debug/release 零告警；release exe `help | head -3` 输出 v0.9.1；GUI 后台截图（`data/private/cost-m7`）订阅态与花费态各一张，960 与 820 最小宽均不挤压不重叠。
+
+## 2026-12-29 M10 让同步更省事（v0.10.0）
+
+- **需求**：老大诉求「最好只登录一次、能持续很长时间、不用再登录、或开页面」→ 两条主线：DeepSeek 官方 API 余额直连（免开网页）+ 静默同步（窗口屏幕外）。
+- **实现**：
+  - `src/keys.rs`（新）：`KeysStore`（`<数据目录>\keys.json`，JSON 键名固定 `<service>_api_key`）、`load/save/get/set/clear/mask_key`（脱敏 `sk-TE…2345`），原子写 tmp→rename；
+  - `src/sync.rs`：`try_deepseek_api`（`GET https://api.deepseek.com/user/balance`，Bearer，15s 超时，ureq 2 + native-tls）在**建 WebView 前**预调用；`deepseek_api_outcome`（200 解析 / 401|403 AuthError / 其它 Fallback）纯函数；成功 → Shared.deepseek 预填、DeepSeek 阶段跳过网页（状态行「DeepSeek 已通过 API 直连」）；`is_available=false` 余额按 `0.00`；
+  - `apply_parsed` 余额合并修复：`total_spent` 只在本次解析出值时覆盖（API 路径不带 → 保留旧值，不再被抹掉）；`balance_granted/balance_topup` 此前从未写入记录 —— 现已写入并参与「未变」判定，MergeOutcome 透传；新建分支同样带明细；
+  - `src/main.rs`：`key set|clear|list` 子命令（set 校验 sk- 前缀、list 脱敏、不回显明文）、help 更新、`sync` 增 `--show`（强制屏幕内）；
+  - 静默同步：`run_cli_sync` 窗口默认 `LogicalPosition(-3400,-2400)`（不抢前台），`need_onscreen`（任一家未登录需操作）时 `set_outer_position(100,100)` 移回屏幕内；`--show` 屏幕内固定位；
+  - `src/gui.rs`：`ApiKeyForm` + `apikey_modal`（密码框、已存 key 脱敏提示、保存/清除已存/取消、错误红条描边）；余额卡 DeepSeek 专属 `Key`/`Key ✓` 按钮（`CardAction::ApiKey`）；`COSTCRAFT_GUI_PREVIEW` 增 `apikey`；Toast 不带本机路径。
+- **修过的坑**：
+  - `cmd_key list` 查 `"deepseek"` 而 JSON 键是 `"deepseek_api_key"` → 永远「未配置」；改用 `keys::api_key_json_name`（改为 pub）；
+  - `apply_parsed` 余额分支 `s.total_spent = p.total_spent` 无条件覆盖 → API 直连把累计消费抹成 None；且 granted/topup 压根没写 → 两处修复并补单测 `merge_deepseek_api_path_preserves_total_spent_and_writes_details`；
+  - mock e2e 首跑 `request_count=0`：环境带 `HTTP_PROXY/HTTPS_PROXY`（本会话沙箱代理）干扰 + 端口占用/旧 exe，`NO_PROXY=127.0.0.1` 明确后复跑命中；
+  - egui `Rect` 无 `stroke` 字段 → 错误描边用 `painter.rect_stroke(..., StrokeKind::Inside)`。
+- **验证**：`cargo test` 64/64（+1 合并单测）；debug 零告警；mock e2e（`data/private/sync-m10`，mock 200 → mock 命中 1 次、余额 110.00/赠金 10.00/充值 100.00 入库、累计消费 500.00 保留、「未变」幂等；mock 401 → 回退网页流程执行、记录不被破坏）；release（deliverables v0.10.0，7,847,424 B，sha256 `cdb9f8d1…`，FileVersion 0.10.0.0）：`help` 输出 v0.10.0、`key set/list` 往返、`sync --if-due` 未到期跳过 rc=0、release mock e2e 同样全绿（未变 4 + 明细 + 累计消费保留）；旧 0.9.1 备份 `backup/costCraft-v0.9.1.exe`。
+- **README**：新增「四·补3、M10 让同步更省事」章节、CLI 用法块 `key` 子命令与 `sync --show`、`COSTCRAFT_GUI_PREVIEW` 增 `apikey`、余额卡描述加 `Key` 按钮、里程碑补 M9（发布 GitHub）与 M10 两行。
+- **遗留**：GUI 截图（`shot_apikey.png` / 余额卡 `Key ✓` / 960 与 820 宽）本单被工具沙箱拦截（PrintWindow 抓屏脚本执行被安全策略拒绝），未出图，留待手动补（脚本复用 `data/private/gui-m5b/_shot.py`，合成数据已备好 `data/private/gui-m10`）；GetForegroundWindow 前后对比未实测（代码路径只 `set_outer_position` 不抢焦点）；其余三家暂无官方 API，仍靠 WebView 登录态。
