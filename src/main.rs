@@ -1,0 +1,673 @@
+//! costCraft：个人 AI 付费订阅到期监测与记录（Rust CLI，本地 JSON）。
+//! 当前范围（M1）：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）；花费计算暂不做（仅保留价格字段记录）。
+//! 用法：costCraft <add|list|check|renew|remove|show|export|help> ...
+
+mod date;
+mod model;
+
+use model::{Cycle, Db, RenewRecord, Subscription};
+use std::io::IsTerminal;
+
+const DEFAULT_WARN_DAYS: i64 = 7;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        print_help();
+        return;
+    }
+    let code = match args[0].as_str() {
+        "add" => cmd_add(&args[1..]),
+        "list" | "ls" => cmd_list(&args[1..], false),
+        "check" | "due" => cmd_list(&args[1..], true),
+        "renew" => cmd_renew(&args[1..]),
+        "remove" | "rm" => cmd_remove(&args[1..]),
+        "show" => cmd_show(&args[1..]),
+        "export" => cmd_export(&args[1..]),
+        "help" | "-h" | "--help" => {
+            print_help();
+            0
+        }
+        other => {
+            eprintln!("未知命令: {}（costCraft help 查看用法）", other);
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn print_help() {
+    println!(
+        r#"costCraft — 个人 AI 付费订阅到期监测与记录（v{}）
+
+用法:
+  costCraft add <名称> --expire <YYYY-MM-DD> [选项]
+      选项: --service <服务商>  --plan <套餐>  --price <价格>  --currency <币种>
+            --cycle <monthly|quarterly|yearly|once>  --start <YYYY-MM-DD>
+            --auto-renew  --note <备注>
+  costCraft list                列出全部订阅（按剩余天数升序）
+  costCraft check [--days N]    只看到期/临期（已过期 + 今天到期 + N 天内，默认 {} 天）
+  costCraft renew <id> [--to <YYYY-MM-DD>] [--note <备注>]
+                                记录一次续费：按周期推进到期日（--to 显式指定新日期）
+  costCraft show <id>           查看单条记录（含续费历史）
+  costCraft remove <id>         删除记录
+  costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
+
+数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
+调试: COSTCRAFT_TODAY=YYYY-MM-DD 可覆盖「今天」（测试用）"#,
+        env!("CARGO_PKG_VERSION"),
+        DEFAULT_WARN_DAYS
+    );
+}
+
+/// 中英文混合显示宽度（CJK 全角按 2 列）。
+fn disp_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            let wide = (0x1100..=0x115F).contains(&u)
+                || (0x2E80..=0xA4CF).contains(&u)
+                || (0xAC00..=0xD7A3).contains(&u)
+                || (0xF900..=0xFAFF).contains(&u)
+                || (0xFE30..=0xFE4F).contains(&u)
+                || (0xFF00..=0xFF60).contains(&u)
+                || (0xFFE0..=0xFFE6).contains(&u);
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+fn pad(s: &str, width: usize) -> String {
+    let w = disp_width(s);
+    let mut out = s.to_string();
+    if w < width {
+        out.push_str(&" ".repeat(width - w));
+    }
+    out
+}
+
+fn fmt_days(days: i64) -> String {
+    if days < 0 {
+        format!("已过 {} 天", -days)
+    } else if days == 0 {
+        "今天".to_string()
+    } else {
+        format!("还有 {} 天", days)
+    }
+}
+
+fn status_of(days: i64, warn: i64) -> &'static str {
+    if days < 0 {
+        "已过期"
+    } else if days == 0 {
+        "今天到期"
+    } else if days <= warn {
+        "临期"
+    } else {
+        "正常"
+    }
+}
+
+fn paint(text: &str, status: &str) -> String {
+    if !std::io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return text.to_string();
+    }
+    let color = match status {
+        "已过期" => "31",   // red
+        "今天到期" => "36", // cyan
+        "临期" => "33",     // yellow
+        _ => "32",          // green
+    };
+    format!("\x1b[{}m{}\x1b[0m", color, text)
+}
+
+fn print_table(rows: &[(Subscription, i64, String)], warn: i64) {
+    let head = ["ID", "名称", "到期日", "剩余", "状态", "周期", "价格", "自动续费", "备注"];
+    let mut w = [2usize, 4, 10, 10, 8, 6, 10, 8, 4];
+    for (r, _, _) in rows {
+        let name = disp_trunc(&r.name, 22);
+        let cycle = r.cycle.map(|c| c.zh().to_string()).unwrap_or_else(|| "-".into());
+        let price = format_price(r);
+        let note = r.note.replace('\n', " ");
+        w[0] = w[0].max(disp_width(&r.id));
+        w[1] = w[1].max(disp_width(&name));
+        w[2] = w[2].max(10);
+        w[3] = w[3].max(10);
+        w[4] = w[4].max(8);
+        w[5] = w[5].max(disp_width(&cycle));
+        w[6] = w[6].max(disp_width(&price));
+        w[8] = w[8].max(disp_width(&note));
+    }
+    println!(
+        "{} {} {} {} {} {} {} {} {}",
+        pad(head[0], w[0]),
+        pad(head[1], w[1]),
+        pad(head[2], w[2]),
+        pad(head[3], w[3]),
+        pad(head[4], w[4]),
+        pad(head[5], w[5]),
+        pad(head[6], w[6]),
+        pad(head[7], w[7]),
+        head[8]
+    );
+    println!(
+        "{} {} {} {} {} {} {} {} {}",
+        "-".repeat(w[0]),
+        "-".repeat(w[1]),
+        "-".repeat(w[2]),
+        "-".repeat(w[3]),
+        "-".repeat(w[4]),
+        "-".repeat(w[5]),
+        "-".repeat(w[6]),
+        "-".repeat(w[7]),
+        "-".repeat(w[8].max(2))
+    );
+    let warn_s = warn.to_string();
+    for (r, days, status) in rows {
+        let name = disp_trunc(&r.name, 22);
+        let cycle = r.cycle.map(|c| c.zh().to_string()).unwrap_or_else(|| "-".into());
+        let price = format_price(r);
+        let auto = if r.auto_renew { "是" } else { "否" };
+        let note = r.note.replace('\n', " ");
+        let st_disp = if *status == "临期" {
+            format!("临期≤{}", warn_s)
+        } else {
+            status.clone()
+        };
+        let st_colored = paint(&pad(&st_disp, w[4]), status);
+        println!(
+            "{} {} {} {} {} {} {} {} {}",
+            pad(&r.id, w[0]),
+            pad(&name, w[1]),
+            pad(&r.expire, w[2]),
+            pad(&fmt_days(*days), w[3]),
+            st_colored,
+            pad(&cycle, w[5]),
+            pad(&price, w[6]),
+            pad(auto, w[7]),
+            note
+        );
+    }
+}
+
+fn disp_trunc(s: &str, max_w: usize) -> String {
+    if disp_width(s) <= max_w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for c in s.chars() {
+        let cw = disp_width(&c.to_string());
+        if w + cw > max_w.saturating_sub(2) {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn format_price(r: &Subscription) -> String {
+    match (&r.price, r.currency.is_empty()) {
+        (Some(p), true) => p.clone(),
+        (Some(p), false) => format!("{} {}", p, r.currency),
+        (None, false) => r.currency.clone(),
+        (None, true) => "-".to_string(),
+    }
+}
+
+fn parse_common_flag<'a>(args: &'a [String], i: &mut usize) -> Option<Result<(&'a str, &'a str), String>> {
+    let a = &args[*i];
+    if !a.starts_with("--") {
+        return None;
+    }
+    if let Some(eq) = a.find('=') {
+        let k = &a[2..eq];
+        let v = &a[eq + 1..];
+        *i += 1;
+        return Some(Ok((k, v)));
+    }
+    let k = &a[2..];
+    if *i + 1 >= args.len() {
+        *i += 1;
+        return Some(Err(format!("选项 --{} 缺少取值", k)));
+    }
+    let v = &args[*i + 1];
+    *i += 2;
+    Some(Ok((k, v)))
+}
+
+fn cmd_add(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft add <名称> --expire <YYYY-MM-DD> [选项]");
+        return 2;
+    }
+    let name = args[0].clone();
+    if name.starts_with("--") {
+        eprintln!("缺少订阅名称；用法: costCraft add <名称> --expire <YYYY-MM-DD>");
+        return 2;
+    }
+    let mut expire = String::new();
+    let mut start = String::new();
+    let mut service = String::new();
+    let mut plan = String::new();
+    let mut price: Option<String> = None;
+    let mut currency = String::new();
+    let mut cycle: Option<Cycle> = None;
+    let mut auto_renew = false;
+    let mut note = String::new();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--auto-renew" {
+            auto_renew = true;
+            i += 1;
+            continue;
+        }
+        let Some(pr) = parse_common_flag(args, &mut i) else {
+            eprintln!("未知参数: {}（选项需以 -- 开头）", args[i]);
+            return 2;
+        };
+        let (k, v) = match pr {
+            Ok(kv) => kv,
+            Err(e) => {
+                eprintln!("{}", e);
+                return 2;
+            }
+        };
+        match k {
+            "expire" => expire = v.to_string(),
+            "start" => start = v.to_string(),
+            "service" => service = v.to_string(),
+            "plan" => plan = v.to_string(),
+            "price" => price = Some(v.to_string()),
+            "currency" => currency = v.to_string(),
+            "cycle" => match Cycle::parse(v) {
+                Some(c) => cycle = Some(c),
+                None => {
+                    eprintln!("--cycle 取值无效: {}（monthly|quarterly|yearly|once）", v);
+                    return 2;
+                }
+            },
+            "note" => note = v.to_string(),
+            other => {
+                eprintln!("未知选项: --{}", other);
+                return 2;
+            }
+        }
+    }
+    if expire.is_empty() {
+        eprintln!("缺少必填选项 --expire <YYYY-MM-DD>");
+        return 2;
+    }
+    if !date::is_valid(&expire) {
+        eprintln!("到期日格式无效: {}（应为 YYYY-MM-DD 且为真实日期）", expire);
+        return 2;
+    }
+    if !start.is_empty() && !date::is_valid(&start) {
+        eprintln!("起始日格式无效: {}（应为 YYYY-MM-DD）", start);
+        return 2;
+    }
+    if let Some(p) = &price {
+        if p.parse::<f64>().is_err() || p.parse::<f64>().map(|x| x < 0.0 || !x.is_finite()).unwrap_or(true) {
+            eprintln!("--price 需为非负数字: {}", p);
+            return 2;
+        }
+    }
+    let mut db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let next_id = db
+        .subscriptions
+        .iter()
+        .filter_map(|s| s.id.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let id = next_id.to_string();
+    let today = model::today();
+    let anchor = date::parse(&expire).map(|(_, _, d)| d);
+    let sub = Subscription {
+        id: id.clone(),
+        name: name.clone(),
+        service,
+        plan,
+        price,
+        currency,
+        cycle,
+        start,
+        expire: expire.clone(),
+        anchor_day: anchor,
+        auto_renew,
+        note,
+        created_at: today.clone(),
+        updated_at: today.clone(),
+        history: vec![RenewRecord {
+            date: today.clone(),
+            action: "add".into(),
+            from: String::new(),
+            to: expire.clone(),
+            note: String::new(),
+        }],
+    };
+    let days = date::diff(&today, &expire).unwrap_or(0);
+    let status = status_of(days, DEFAULT_WARN_DAYS);
+    db.subscriptions.push(sub);
+    if let Err(e) = model::save_db(&db) {
+        eprintln!("{}", e);
+        return 1;
+    }
+    println!(
+        "已添加 #{} {}（到期 {}，{}，当前{}）",
+        id,
+        name,
+        expire,
+        fmt_days(days),
+        status
+    );
+    0
+}
+
+fn collect_sorted(db: &Db, today: &str) -> Vec<(Subscription, i64, String)> {
+    let mut rows: Vec<(Subscription, i64, String)> = db
+        .subscriptions
+        .iter()
+        .map(|s| {
+            let days = date::diff(today, &s.expire).unwrap_or(0);
+            let status = status_of(days, DEFAULT_WARN_DAYS).to_string();
+            (s.clone(), days, status)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.id.cmp(&b.0.id)));
+    rows
+}
+
+fn print_summary(rows: &[(Subscription, i64, String)], warn: i64) {
+    let expired = rows.iter().filter(|r| r.1 < 0).count();
+    let today_n = rows.iter().filter(|r| r.1 == 0).count();
+    let soon = rows.iter().filter(|r| r.1 > 0 && r.1 <= warn).count();
+    let ok = rows.len() - expired - today_n - soon;
+    println!(
+        "\n共 {} 条 · 已过期 {} · 今天到期 {} · 临期≤{}天 {} · 正常 {}",
+        rows.len(),
+        expired,
+        today_n,
+        warn,
+        soon,
+        ok
+    );
+}
+
+fn cmd_list(args: &[String], only_due: bool) -> i32 {
+    let mut warn = DEFAULT_WARN_DAYS;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--days" => {
+                if i + 1 >= args.len() {
+                    eprintln!("--days 缺少取值");
+                    return 2;
+                }
+                match args[i + 1].parse::<i64>() {
+                    Ok(n) if n >= 0 => warn = n,
+                    _ => {
+                        eprintln!("--days 需为非负整数");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                eprintln!("未知参数: {}", other);
+                return 2;
+            }
+        }
+    }
+    let db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let today = model::today();
+    let all = collect_sorted(&db, &today);
+    let rows: Vec<(Subscription, i64, String)> = if only_due {
+        all.iter()
+            .filter(|(_, d, _)| *d <= warn)
+            .map(|(s, d, _)| (s.clone(), *d, status_of(*d, warn).to_string()))
+            .collect()
+    } else {
+        all.iter()
+            .map(|(s, d, _)| (s.clone(), *d, status_of(*d, warn).to_string()))
+            .collect()
+    };
+    if rows.is_empty() {
+        if only_due {
+            println!(
+                "✓ 没有已过期或 {} 天内到期的订阅（今天 {}）",
+                warn, today
+            );
+        } else {
+            println!("尚无订阅记录。用 `costCraft add <名称> --expire <YYYY-MM-DD>` 添加。");
+        }
+        return 0;
+    }
+    println!("今天 {} ｜ 临期阈值 {} 天\n", today, warn);
+    print_table(&rows, warn);
+    print_summary(&rows, warn);
+    0
+}
+
+fn cmd_renew(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft renew <id> [--to <YYYY-MM-DD>] [--note <备注>]");
+        return 2;
+    }
+    let id = args[0].clone();
+    let mut to = String::new();
+    let mut note = String::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        let Some(pr) = parse_common_flag(args, &mut i) else {
+            eprintln!("未知参数: {}", args[i]);
+            return 2;
+        };
+        let (k, v) = match pr {
+            Ok(kv) => kv,
+            Err(e) => {
+                eprintln!("{}", e);
+                return 2;
+            }
+        };
+        match k {
+            "to" => to = v.to_string(),
+            "note" => note = v.to_string(),
+            other => {
+                eprintln!("未知选项: --{}", other);
+                return 2;
+            }
+        }
+    }
+    let mut db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let today = model::today();
+    let Some(sub) = db.subscriptions.iter_mut().find(|s| s.id == id) else {
+        eprintln!("找不到订阅 #{}", id);
+        return 1;
+    };
+    let old = sub.expire.clone();
+    let new_expire = if !to.is_empty() {
+        if !date::is_valid(&to) {
+            eprintln!("--to 日期无效: {}（应为 YYYY-MM-DD）", to);
+            return 2;
+        }
+        to.clone()
+    } else {
+        let Some(cycle) = sub.cycle else {
+            eprintln!("该记录未设置周期（--cycle），请用 --to <YYYY-MM-DD> 显式指定新的到期日");
+            return 2;
+        };
+        let Some(months) = cycle.months() else {
+            eprintln!("一次性订阅（once）不能按周期推进，请用 --to <YYYY-MM-DD> 指定新日期");
+            return 2;
+        };
+        let anchor = sub.anchor_day.or_else(|| date::parse(&old).map(|(_, _, d)| d));
+        date::add_months(&old, months, anchor).unwrap_or_else(|| old.clone())
+    };
+    sub.expire = new_expire.clone();
+    sub.updated_at = today.clone();
+    sub.history.push(RenewRecord {
+        date: today.clone(),
+        action: "renew".into(),
+        from: old.clone(),
+        to: new_expire.clone(),
+        note,
+    });
+    let days = date::diff(&today, &new_expire).unwrap_or(0);
+    let sub_name = sub.name.clone();
+    if let Err(e) = model::save_db(&db) {
+        eprintln!("{}", e);
+        return 1;
+    }
+    println!(
+        "已记录 #{} {} 续费：{} → {}（{}）",
+        id,
+        sub_name,
+        old,
+        new_expire,
+        fmt_days(days)
+    );
+    0
+}
+
+fn cmd_remove(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft remove <id>");
+        return 2;
+    }
+    let id = &args[0];
+    let mut db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let before = db.subscriptions.len();
+    let removed: Vec<&Subscription> = db.subscriptions.iter().filter(|s| &s.id == id).collect();
+    if removed.is_empty() {
+        eprintln!("找不到订阅 #{}", id);
+        return 1;
+    }
+    let name = removed[0].name.clone();
+    db.subscriptions.retain(|s| &s.id != id);
+    if let Err(e) = model::save_db(&db) {
+        eprintln!("{}", e);
+        return 1;
+    }
+    println!("已删除 #{} {}（剩余 {} 条）", id, name, before - 1);
+    0
+}
+
+fn cmd_show(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft show <id>");
+        return 2;
+    }
+    let id = &args[0];
+    let db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let Some(s) = db.subscriptions.iter().find(|s| &s.id == id) else {
+        eprintln!("找不到订阅 #{}", id);
+        return 1;
+    };
+    let today = model::today();
+    let days = date::diff(&today, &s.expire).unwrap_or(0);
+    println!("ID:       {}", s.id);
+    println!("名称:     {}", s.name);
+    if !s.service.is_empty() {
+        println!("服务商:   {}", s.service);
+    }
+    if !s.plan.is_empty() {
+        println!("套餐:     {}", s.plan);
+    }
+    let price = format_price(s);
+    if price != "-" {
+        println!("价格:     {}（仅记录）", price);
+    }
+    if let Some(c) = s.cycle {
+        println!("周期:     {}", c.zh());
+    }
+    if !s.start.is_empty() {
+        println!("起始日:   {}", s.start);
+    }
+    println!(
+        "到期日:   {}（{}，{}）",
+        s.expire,
+        fmt_days(days),
+        status_of(days, DEFAULT_WARN_DAYS)
+    );
+    println!("自动续费: {}", if s.auto_renew { "是" } else { "否" });
+    if !s.note.is_empty() {
+        println!("备注:     {}", s.note);
+    }
+    println!("创建/更新: {} / {}", s.created_at, s.updated_at);
+    if !s.history.is_empty() {
+        println!("记录历史:");
+        for h in &s.history {
+            let mut line = format!("  {}  {}", h.date, h.action);
+            if !h.from.is_empty() || !h.to.is_empty() {
+                line.push_str(&format!("  {} → {}", h.from, h.to));
+            }
+            if !h.note.is_empty() {
+                line.push_str(&format!("  ({})", h.note));
+            }
+            println!("{}", line);
+        }
+    }
+    0
+}
+
+fn cmd_export(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("用法: costCraft export <文件路径>");
+        return 2;
+    }
+    let out = &args[0];
+    let db = match model::load_db() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let text = match serde_json::to_string_pretty(&db) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("序列化失败: {}", e);
+            return 1;
+        }
+    };
+    if let Err(e) = std::fs::write(out, text) {
+        eprintln!("写入 {} 失败: {}", out, e);
+        return 1;
+    }
+    println!("已导出 {} 条记录到 {}（含价格等敏感信息，注意妥善保管）", db.subscriptions.len(), out);
+    0
+}

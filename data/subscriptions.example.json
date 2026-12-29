@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "subscriptions": [
+    {
+      "id": "1",
+      "name": "ChatGPT Plus",
+      "service": "OpenAI",
+      "plan": "Plus",
+      "price": "20.00",
+      "currency": "USD",
+      "cycle": "monthly",
+      "start": "2026-12-05",
+      "expire": "2027-01-05",
+      "anchor_day": 5,
+      "auto_renew": true,
+      "note": "示例记录（虚构数据）",
+      "created_at": "2026-12-05",
+      "updated_at": "2026-12-05",
+      "history": [
+        {
+          "date": "2026-12-05",
+          "action": "add",
+          "from": "",
+          "to": "2027-01-05",
+          "note": ""
+        }
+      ]
+    },
+    {
+      "id": "2",
+      "name": "Gemini Advanced",
+      "service": "Google",
+      "plan": "AI Premium",
+      "price": "19.99",
+      "currency": "USD",
+      "cycle": "monthly",
+      "start": "2026-11-20",
+      "expire": "2027-01-01",
+      "anchor_day": 1,
+      "auto_renew": false,
+      "note": "示例：已取消自动续费，到期不续",
+      "created_at": "2026-11-20",
+      "updated_at": "2026-12-20",
+      "history": [
+        {
+          "date": "2026-11-20",
+          "action": "add",
+          "from": "",
+          "to": "2026-12-20",
+          "note": ""
+        },
+        {
+          "date": "2026-12-20",
+          "action": "renew",
+          "from": "2026-12-20",
+          "to": "2027-01-01",
+          "note": "提前取消自动续费，到期终止"
+        }
+      ]
+    },
+    {
+      "id": "3",
+      "name": "Claude Pro",
+      "service": "Anthropic",
+      "plan": "Pro",
+      "price": "20.00",
+      "currency": "USD",
+      "cycle": "yearly",
+      "start": "2026-06-15",
+      "expire": "2027-06-15",
+      "anchor_day": 15,
+      "auto_renew": true,
+      "note": "示例：年付",
+      "created_at": "2026-06-15",
+      "updated_at": "2026-06-15",
+      "history": [
+        {
+          "date": "2026-06-15",
+          "action": "add",
+          "from": "",
+          "to": "2027-06-15",
+          "note": ""
+        }
+      ]
+    }
+  ]
+}
