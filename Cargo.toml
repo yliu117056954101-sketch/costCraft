@@ -1,6 +1,6 @@
 [package]
 name = "costcraft"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "个人 AI 付费订阅到期监测与记录（Rust，CLI + 原生 egui 桌面端 + WebView2 账号同步，本地 JSON）"
 license = "MIT"

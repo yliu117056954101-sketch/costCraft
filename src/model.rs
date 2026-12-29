@@ -63,9 +63,18 @@ pub struct Subscription {
     pub name: String,
     #[serde(default)]
     pub service: String,
-    /// 账号同步来源键："chatgpt" / "google" / 空（手工记录）；同步时按此匹配已有记录
+    /// 账号同步来源键："chatgpt" / "google" / "workbuddy" / "deepseek" / 空（手工记录）；同步时按此匹配已有记录
     #[serde(default)]
     pub source: String,
+    /// 记录类型（M5b）："" / "subscription" = 订阅型（有到期日）；"balance" = 余额型（如 DeepSeek，无到期日、无周期）
+    #[serde(default)]
+    pub kind: String,
+    /// 余额型：当前余额（数值字符串，仅记录不参与计算；订阅型为 None）
+    #[serde(default)]
+    pub balance: Option<String>,
+    /// 余额型：累计消费（可选，数值字符串；订阅型为 None）
+    #[serde(default)]
+    pub total_spent: Option<String>,
     #[serde(default)]
     pub plan: String,
     /// 原始价格字符串（仅记录；M1 不做花费计算）
@@ -92,6 +101,13 @@ pub struct Subscription {
     pub updated_at: String,
     #[serde(default)]
     pub history: Vec<RenewRecord>,
+}
+
+impl Subscription {
+    /// 是否余额型记录（DeepSeek 等「显示余额」型：无到期日/周期，不参与到期统计与续费）。
+    pub fn is_balance(&self) -> bool {
+        self.kind == "balance"
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -388,6 +404,9 @@ mod tests {
             name: name.into(),
             service: "OpenAI".into(),
             source: source.into(),
+            kind: String::new(),
+            balance: None,
+            total_spent: None,
             plan: "Plus".into(),
             price: Some("20.00".into()),
             currency: "USD".into(),
@@ -563,5 +582,43 @@ mod tests {
         assert_eq!(loaded.subscriptions[0].source, "");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_data_without_kind_balance_deserializes() {
+        // v0.5.x 及更早的订阅记录没有 kind / balance / total_spent 字段：默认空 / None，按订阅型处理
+        let old = r#"{
+            "id": "7",
+            "name": "旧订阅",
+            "service": "OpenAI",
+            "source": "chatgpt",
+            "plan": "Plus",
+            "price": "20.00",
+            "currency": "USD",
+            "cycle": "monthly",
+            "expire": "2027-03-01",
+            "anchor_day": 1,
+            "auto_renew": true,
+            "note": "老数据",
+            "created_at": "2026-12-01",
+            "updated_at": "2026-12-01",
+            "history": []
+        }"#;
+        let sub: Subscription = serde_json::from_str(old).unwrap();
+        assert_eq!(sub.kind, "");
+        assert!(sub.balance.is_none());
+        assert!(sub.total_spent.is_none());
+        assert!(!sub.is_balance());
+        // 新字段回写后仍能正常读回
+        let back: Subscription = serde_json::from_str(&serde_json::to_string(&sub).unwrap()).unwrap();
+        assert_eq!(back.name, "旧订阅");
+        assert_eq!(back.kind, "");
+        // 余额型
+        let bal = r#"{"id":"8","name":"DeepSeek 余额","service":"DeepSeek","source":"deepseek","kind":"balance","balance":"123.45","total_spent":"678.90","currency":"CNY","plan":"","price":null,"cycle":null,"start":"","expire":"","auto_renew":false,"note":"","created_at":"2026-12-29","updated_at":"2026-12-29","history":[]}"#;
+        let b: Subscription = serde_json::from_str(bal).unwrap();
+        assert!(b.is_balance());
+        assert_eq!(b.balance.as_deref(), Some("123.45"));
+        assert_eq!(b.total_spent.as_deref(), Some("678.90"));
+        assert_eq!(b.currency, "CNY");
     }
 }

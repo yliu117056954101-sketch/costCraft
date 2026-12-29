@@ -154,8 +154,9 @@ fn print_help() {
   costCraft show <id>           查看单条记录（含续费历史）
   costCraft remove <id>         删除记录
   costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-  costCraft sync                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页与
-                                WorkBuddy 套餐与积分页（已登录会自动读取并关闭；首次需在窗口里登录一次）
+  costCraft sync                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
+                                WorkBuddy 套餐与积分页、DeepSeek 用量页（余额型）
+                                （已登录会自动读取并关闭；首次需在窗口里登录一次）
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
 调试: COSTCRAFT_TODAY=YYYY-MM-DD 可覆盖「今天」（测试用）"#,
@@ -220,26 +221,80 @@ fn paint(text: &str, status: &str) -> String {
         "已过期" => "31",   // red
         "今天到期" => "36", // cyan
         "临期" => "33",     // yellow
+        "余额" => "96",     // bright cyan（余额型专属色）
         _ => "32",          // green
     };
     format!("\x1b[{}m{}\x1b[0m", color, text)
 }
 
+/// 余额型展示：`¥88.66 CNY`（无币种时仅 `¥88.66`）。
+fn money_text(amount: &str, currency: &str) -> String {
+    if currency.is_empty() {
+        format!("¥{}", amount)
+    } else {
+        format!("¥{} {}", amount, currency)
+    }
+}
+
+fn balance_text(r: &Subscription) -> String {
+    match &r.balance {
+        Some(b) => money_text(b, &r.currency),
+        None => "-".to_string(),
+    }
+}
+
+/// 表格一行的各列文本：(到期日, 剩余, 状态显示, 周期, 价格, 自动续费)。
+/// 余额型（DeepSeek 等）特殊显示：到期日 `—`、剩余列 `¥余额 CNY`、状态 `余额`、周期 `-`、价格列显示累计消费、自动续费 `-`。
+fn row_cells(
+    r: &Subscription,
+    days: i64,
+    status: &str,
+    warn: i64,
+) -> (String, String, String, String, String, String) {
+    if r.is_balance() {
+        let total = r
+            .total_spent
+            .as_deref()
+            .map(|t| format!("累计 {}", money_text(t, &r.currency)))
+            .unwrap_or_else(|| "-".to_string());
+        return (
+            "—".to_string(),
+            balance_text(r),
+            "余额".to_string(),
+            "-".to_string(),
+            total,
+            "-".to_string(),
+        );
+    }
+    let cycle = r
+        .cycle
+        .map(|c| c.zh().to_string())
+        .unwrap_or_else(|| "-".into());
+    let price = format_price(r);
+    let auto = if r.auto_renew { "是" } else { "否" }.to_string();
+    let st_disp = if status == "临期" {
+        format!("临期≤{}", warn)
+    } else {
+        status.to_string()
+    };
+    (r.expire.clone(), fmt_days(days), st_disp, cycle, price, auto)
+}
+
 fn print_table(rows: &[(Subscription, i64, String)], warn: i64) {
     let head = ["ID", "名称", "到期日", "剩余", "状态", "周期", "价格", "自动续费", "备注"];
     let mut w = [2usize, 4, 10, 10, 8, 6, 10, 8, 4];
-    for (r, _, _) in rows {
+    for (r, days, status) in rows {
         let name = disp_trunc(&r.name, 22);
-        let cycle = r.cycle.map(|c| c.zh().to_string()).unwrap_or_else(|| "-".into());
-        let price = format_price(r);
+        let (expire_c, rem_c, st_disp, cycle, price, auto) = row_cells(r, *days, status, warn);
         let note = r.note.replace('\n', " ");
         w[0] = w[0].max(disp_width(&r.id));
         w[1] = w[1].max(disp_width(&name));
-        w[2] = w[2].max(10);
-        w[3] = w[3].max(10);
-        w[4] = w[4].max(8);
+        w[2] = w[2].max(10).max(disp_width(&expire_c));
+        w[3] = w[3].max(10).max(disp_width(&rem_c));
+        w[4] = w[4].max(8).max(disp_width(&st_disp));
         w[5] = w[5].max(disp_width(&cycle));
         w[6] = w[6].max(disp_width(&price));
+        w[7] = w[7].max(disp_width(&auto));
         w[8] = w[8].max(disp_width(&note));
     }
     println!(
@@ -266,29 +321,21 @@ fn print_table(rows: &[(Subscription, i64, String)], warn: i64) {
         "-".repeat(w[7]),
         "-".repeat(w[8].max(2))
     );
-    let warn_s = warn.to_string();
     for (r, days, status) in rows {
         let name = disp_trunc(&r.name, 22);
-        let cycle = r.cycle.map(|c| c.zh().to_string()).unwrap_or_else(|| "-".into());
-        let price = format_price(r);
-        let auto = if r.auto_renew { "是" } else { "否" };
+        let (expire_c, rem_c, st_disp, cycle, price, auto) = row_cells(r, *days, status, warn);
         let note = r.note.replace('\n', " ");
-        let st_disp = if *status == "临期" {
-            format!("临期≤{}", warn_s)
-        } else {
-            status.clone()
-        };
         let st_colored = paint(&pad(&st_disp, w[4]), status);
         println!(
             "{} {} {} {} {} {} {} {} {}",
             pad(&r.id, w[0]),
             pad(&name, w[1]),
-            pad(&r.expire, w[2]),
-            pad(&fmt_days(*days), w[3]),
+            pad(&expire_c, w[2]),
+            pad(&rem_c, w[3]),
             st_colored,
             pad(&cycle, w[5]),
             pad(&price, w[6]),
-            pad(auto, w[7]),
+            pad(&auto, w[7]),
             note
         );
     }
@@ -441,6 +488,9 @@ fn cmd_add(args: &[String]) -> i32 {
         name: name.clone(),
         service,
         source: String::new(),
+        kind: String::new(),
+        balance: None,
+        total_spent: None,
         plan,
         price,
         currency,
@@ -483,9 +533,14 @@ fn collect_sorted(db: &Db, today: &str) -> Vec<(Subscription, i64, String)> {
         .subscriptions
         .iter()
         .map(|s| {
-            let days = date::diff(today, &s.expire).unwrap_or(0);
-            let status = status_of(days, DEFAULT_WARN_DAYS).to_string();
-            (s.clone(), days, status)
+            if s.is_balance() {
+                // 余额型无到期日：days 置最大排到最后，状态固定「余额」
+                (s.clone(), i64::MAX, "余额".to_string())
+            } else {
+                let days = date::diff(today, &s.expire).unwrap_or(0);
+                let status = status_of(days, DEFAULT_WARN_DAYS).to_string();
+                (s.clone(), days, status)
+            }
         })
         .collect();
     rows.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.id.cmp(&b.0.id)));
@@ -493,18 +548,22 @@ fn collect_sorted(db: &Db, today: &str) -> Vec<(Subscription, i64, String)> {
 }
 
 fn print_summary(rows: &[(Subscription, i64, String)], warn: i64) {
-    let expired = rows.iter().filter(|r| r.1 < 0).count();
-    let today_n = rows.iter().filter(|r| r.1 == 0).count();
-    let soon = rows.iter().filter(|r| r.1 > 0 && r.1 <= warn).count();
-    let ok = rows.len() - expired - today_n - soon;
+    // 到期四态只统计订阅型；余额型单独计数（不参与 已过期 / 今天到期 / 临期 / 正常）
+    let subs: Vec<&(Subscription, i64, String)> = rows.iter().filter(|r| !r.0.is_balance()).collect();
+    let expired = subs.iter().filter(|r| r.1 < 0).count();
+    let today_n = subs.iter().filter(|r| r.1 == 0).count();
+    let soon = subs.iter().filter(|r| r.1 > 0 && r.1 <= warn).count();
+    let ok = subs.len() - expired - today_n - soon;
+    let balance_n = rows.len() - subs.len();
     println!(
-        "\n共 {} 条 · 已过期 {} · 今天到期 {} · 临期≤{}天 {} · 正常 {}",
+        "\n共 {} 条 · 已过期 {} · 今天到期 {} · 临期≤{}天 {} · 正常 {} · 余额型 {}",
         rows.len(),
         expired,
         today_n,
         warn,
         soon,
-        ok
+        ok,
+        balance_n
     );
 }
 
@@ -543,13 +602,20 @@ fn cmd_list(args: &[String], only_due: bool) -> i32 {
     let today = model::today();
     let all = collect_sorted(&db, &today);
     let rows: Vec<(Subscription, i64, String)> = if only_due {
+        // check 默认不含余额型（余额型不会到期）
         all.iter()
-            .filter(|(_, d, _)| *d <= warn)
+            .filter(|(s, d, _)| !s.is_balance() && *d <= warn)
             .map(|(s, d, _)| (s.clone(), *d, status_of(*d, warn).to_string()))
             .collect()
     } else {
         all.iter()
-            .map(|(s, d, _)| (s.clone(), *d, status_of(*d, warn).to_string()))
+            .map(|(s, d, _)| {
+                if s.is_balance() {
+                    (s.clone(), *d, "余额".to_string())
+                } else {
+                    (s.clone(), *d, status_of(*d, warn).to_string())
+                }
+            })
             .collect()
     };
     if rows.is_empty() {
@@ -611,6 +677,10 @@ fn cmd_renew(args: &[String]) -> i32 {
         eprintln!("找不到订阅 #{}", id);
         return 1;
     };
+    if sub.is_balance() {
+        eprintln!("#{} 余额型记录无需续费，可重新同步或编辑", id);
+        return 2;
+    }
     let old = sub.expire.clone();
     let new_expire = if !to.is_empty() {
         if !date::is_valid(&to) {
@@ -702,8 +772,6 @@ fn cmd_show(args: &[String]) -> i32 {
         eprintln!("找不到订阅 #{}", id);
         return 1;
     };
-    let today = model::today();
-    let days = date::diff(&today, &s.expire).unwrap_or(0);
     println!("ID:       {}", s.id);
     println!("名称:     {}", s.name);
     if !s.service.is_empty() {
@@ -711,6 +779,21 @@ fn cmd_show(args: &[String]) -> i32 {
     }
     if !s.source.is_empty() {
         println!("同步来源: {}", s.source);
+    }
+    if s.is_balance() {
+        // 余额型（DeepSeek 等）：无到期日 / 周期 / 价格，只显示余额、累计消费与最后同步
+        println!("类型:     余额型");
+        println!("余额:     {}", balance_text(s));
+        if let Some(ts) = &s.total_spent {
+            println!("累计消费: {}", money_text(ts, &s.currency));
+        }
+        println!("最后同步: {}", s.updated_at);
+        if !s.note.is_empty() {
+            println!("备注:     {}", s.note);
+        }
+        println!("创建/更新: {} / {}", s.created_at, s.updated_at);
+        print_history(&s.history);
+        return 0;
     }
     if !s.plan.is_empty() {
         println!("套餐:     {}", s.plan);
@@ -725,6 +808,8 @@ fn cmd_show(args: &[String]) -> i32 {
     if !s.start.is_empty() {
         println!("起始日:   {}", s.start);
     }
+    let today = model::today();
+    let days = date::diff(&today, &s.expire).unwrap_or(0);
     println!(
         "到期日:   {}（{}，{}）",
         s.expire,
@@ -736,20 +821,25 @@ fn cmd_show(args: &[String]) -> i32 {
         println!("备注:     {}", s.note);
     }
     println!("创建/更新: {} / {}", s.created_at, s.updated_at);
-    if !s.history.is_empty() {
-        println!("记录历史:");
-        for h in &s.history {
-            let mut line = format!("  {}  {}", h.date, h.action);
-            if !h.from.is_empty() || !h.to.is_empty() {
-                line.push_str(&format!("  {} → {}", h.from, h.to));
-            }
-            if !h.note.is_empty() {
-                line.push_str(&format!("  ({})", h.note));
-            }
-            println!("{}", line);
-        }
-    }
+    print_history(&s.history);
     0
+}
+
+fn print_history(history: &[RenewRecord]) {
+    if history.is_empty() {
+        return;
+    }
+    println!("记录历史:");
+    for h in history {
+        let mut line = format!("  {}  {}", h.date, h.action);
+        if !h.from.is_empty() || !h.to.is_empty() {
+            line.push_str(&format!("  {} → {}", h.from, h.to));
+        }
+        if !h.note.is_empty() {
+            line.push_str(&format!("  ({})", h.note));
+        }
+        println!("{}", line);
+    }
 }
 
 fn cmd_export(args: &[String]) -> i32 {

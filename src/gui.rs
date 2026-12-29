@@ -60,6 +60,8 @@ struct Palette {
     amber: Color32,
     /// 已过期红
     red: Color32,
+    /// 余额型专属青绿（与订阅四态区分）
+    teal: Color32,
     /// 分段控件轨道 / 深一点的灰底
     track: Color32,
     /// 小标签（chips）浅灰底
@@ -82,6 +84,7 @@ fn palette() -> Palette {
         green: Color32::from_rgb(30, 158, 106),
         amber: Color32::from_rgb(217, 130, 12),
         red: Color32::from_rgb(220, 76, 76),
+        teal: Color32::from_rgb(15, 157, 155),
         track: Color32::from_rgb(232, 235, 242),
         chip_bg: Color32::from_rgb(241, 243, 248),
     }
@@ -312,6 +315,22 @@ fn price_text(s: &Subscription) -> String {
         (Some(pr), false) => format!("{} {}", pr, s.currency),
         (None, false) => s.currency.clone(),
         (None, true) => String::new(),
+    }
+}
+
+/// 余额型金额展示：`¥88.66 CNY`（无币种时仅 `¥88.66`）。
+fn money_text(amount: &str, currency: &str) -> String {
+    if currency.is_empty() {
+        format!("¥{}", amount)
+    } else {
+        format!("¥{} {}", amount, currency)
+    }
+}
+
+fn balance_text(s: &Subscription) -> String {
+    match &s.balance {
+        Some(b) => money_text(b, &s.currency),
+        None => "—".to_string(),
     }
 }
 
@@ -622,6 +641,8 @@ enum Filter {
     DueToday,
     Soon,
     Normal,
+    /// 只看余额型记录（DeepSeek 等）
+    Balance,
 }
 
 impl Filter {
@@ -632,6 +653,7 @@ impl Filter {
             Filter::DueToday => 2,
             Filter::Soon => 3,
             Filter::Normal => 4,
+            Filter::Balance => 5,
         }
     }
     fn from_index(i: usize) -> Self {
@@ -640,6 +662,7 @@ impl Filter {
             2 => Filter::DueToday,
             3 => Filter::Soon,
             4 => Filter::Normal,
+            5 => Filter::Balance,
             _ => Filter::All,
         }
     }
@@ -650,15 +673,18 @@ impl Filter {
             Filter::DueToday => "今天到期",
             Filter::Soon => "临期 ≤7 天",
             Filter::Normal => "正常",
+            Filter::Balance => "余额",
         }
     }
-    fn matches(self, days: i64) -> bool {
+    /// 余额型（kind=balance）只归 Balance / All 管；订阅四态只看订阅型记录（余额型 days 为哨兵最大值）。
+    fn matches(self, s: &Subscription, days: i64) -> bool {
         match self {
             Filter::All => true,
-            Filter::Expired => days < 0,
-            Filter::DueToday => days == 0,
-            Filter::Soon => days > 0 && days <= WARN_DAYS,
-            Filter::Normal => days > WARN_DAYS,
+            Filter::Balance => s.is_balance(),
+            Filter::Expired => !s.is_balance() && days < 0,
+            Filter::DueToday => !s.is_balance() && days == 0,
+            Filter::Soon => !s.is_balance() && days > 0 && days <= WARN_DAYS,
+            Filter::Normal => !s.is_balance() && days > WARN_DAYS,
         }
     }
 }
@@ -680,6 +706,8 @@ fn matches_query(s: &Subscription, q: &str) -> bool {
 
 struct FormState {
     id: Option<String>,
+    /// 是否余额型记录（编辑时只允许改名称/服务商/备注）
+    balance: bool,
     name: String,
     service: String,
     plan: String,
@@ -697,6 +725,7 @@ impl FormState {
     fn new() -> Self {
         FormState {
             id: None,
+            balance: false,
             name: String::new(),
             service: String::new(),
             plan: String::new(),
@@ -727,6 +756,7 @@ impl FormState {
             .unwrap_or(0);
         FormState {
             id: Some(s.id.clone()),
+            balance: s.is_balance(),
             name: s.name.clone(),
             service: s.service.clone(),
             plan: s.plan.clone(),
@@ -797,6 +827,12 @@ impl GuiApp {
                         app.form = Some(FormState::from_sub(s));
                     }
                 }
+                "editbal" => {
+                    // 截图核对用：打开第一条余额型记录的编辑弹窗
+                    if let Some(s) = app.db.subscriptions.iter().find(|s| s.is_balance()) {
+                        app.form = Some(FormState::from_sub(s));
+                    }
+                }
                 "confirm" => {
                     if let Some(s) = app.db.subscriptions.first() {
                         app.confirm_delete = Some((s.id.clone(), s.name.clone()));
@@ -853,6 +889,22 @@ impl GuiApp {
         if name.is_empty() {
             return Err("请填写订阅名称".into());
         }
+        let today = today();
+        if form.balance {
+            // 余额型记录（DeepSeek 等）：余额/累计消费/币种由同步更新，这里只允许改名称、服务商、备注
+            if let Some(id) = &form.id {
+                let Some(sub) = self.db.subscriptions.iter_mut().find(|s| &s.id == id) else {
+                    return Err(format!("找不到订阅 #{}", id));
+                };
+                sub.name = name;
+                sub.service = form.service.trim().to_string();
+                sub.note = form.note.trim().to_string();
+                sub.updated_at = today;
+                model::save_db(&self.db)?;
+                return Ok(());
+            }
+            return Err("余额型记录由同步生成，不能手动新增".into());
+        }
         let expire = form.expire.trim().to_string();
         if !date::is_valid(&expire) {
             return Err("到期日格式无效：应为 YYYY-MM-DD 且是真实日期".into());
@@ -872,7 +924,6 @@ impl GuiApp {
         };
         let cycle = Self::cycle_of(form.cycle_idx);
         let anchor = date::parse(&expire).map(|(_, _, d)| d);
-        let today = today();
         if let Some(id) = &form.id {
             let Some(sub) = self.db.subscriptions.iter_mut().find(|s| &s.id == id) else {
                 return Err(format!("找不到订阅 #{}", id));
@@ -903,6 +954,9 @@ impl GuiApp {
                 name,
                 service: form.service.trim().to_string(),
                 source: String::new(),
+                kind: String::new(),
+                balance: None,
+                total_spent: None,
                 plan: form.plan.trim().to_string(),
                 price: price_opt,
                 currency: form.currency.trim().to_uppercase(),
@@ -933,6 +987,10 @@ impl GuiApp {
             self.set_toast(format!("找不到订阅 #{}", id), false);
             return;
         };
+        if sub.is_balance() {
+            self.set_toast("余额型记录无需续费，可重新同步或编辑", false);
+            return;
+        }
         let Some(cycle) = sub.cycle else {
             self.set_toast("该记录未设置周期，请点「编辑」直接改到期日", false);
             return;
@@ -1105,18 +1163,31 @@ impl GuiApp {
         );
     }
 
-    /// 5 张可点 KPI 统计卡：色点 + 小标签 + 大号粗体数字；点击切换筛选，选中主色描边 + 浅底。
-    fn kpi_row(&mut self, ui: &mut Ui, p: &Palette, total: usize, expired: usize, due_today: usize, soon: usize, normal: usize) {
-        let items: [(Filter, usize, Color32); 5] = [
+    /// 6 张可点 KPI 统计卡：色点 + 小标签 + 大号粗体数字；点击切换筛选，选中主色描边 + 浅底。
+    /// 前 5 张为订阅四态（不含余额型），第 6 张「余额」= 余额型记录条数（DeepSeek 等）。
+    #[allow(clippy::too_many_arguments)]
+    fn kpi_row(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        total: usize,
+        expired: usize,
+        due_today: usize,
+        soon: usize,
+        normal: usize,
+        balance_n: usize,
+    ) {
+        let items: [(Filter, usize, Color32); 6] = [
             (Filter::All, total, p.accent),
             (Filter::Expired, expired, p.red),
             (Filter::DueToday, due_today, p.accent),
             (Filter::Soon, soon, p.amber),
             (Filter::Normal, normal, p.green),
+            (Filter::Balance, balance_n, p.teal),
         ];
-        let gap = 12.0;
+        let gap = 10.0;
         let avail = ui.available_width();
-        let w = ((avail - gap * 4.0) / 5.0).floor();
+        let w = ((avail - gap * 5.0) / 6.0).floor();
         let h = 82.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -1142,13 +1213,13 @@ impl GuiApp {
                 painter.add(card_shadow().as_shape(rect, CornerRadius::same(14)));
                 painter.rect_filled(rect, CornerRadius::same(14), fill);
                 painter.rect_stroke(rect, CornerRadius::same(14), stroke, StrokeKind::Inside);
-                let x = rect.left() + 18.0;
+                let x = rect.left() + 14.0;
                 painter.circle_filled(Pos2::new(x + 4.0, rect.top() + 23.0), 4.0, color);
                 painter.text(
                     Pos2::new(x + 15.0, rect.top() + 23.0),
                     Align2::LEFT_CENTER,
                     f.label(),
-                    f_reg(12.5),
+                    f_reg(12.0),
                     if selected { p.ink } else { p.sub },
                 );
                 let num_col = if value == 0 && !selected { p.muted } else { p.ink };
@@ -1173,7 +1244,7 @@ impl GuiApp {
     fn toolbar(&mut self, ui: &mut Ui, p: &Palette, today: &str, shown: usize) {
         ui.horizontal(|ui| {
             let mut idx = self.filter.index();
-            segmented(ui, p, &["全部", "已过期", "今天到期", "临期", "正常"], &mut idx);
+            segmented(ui, p, &["全部", "已过期", "今天到期", "临期", "正常", "余额"], &mut idx);
             self.filter = Filter::from_index(idx);
             ui.add_space(6.0);
             search_box(ui, p, &mut self.query);
@@ -1292,6 +1363,7 @@ impl GuiApp {
             return;
         };
         let is_edit = form.id.is_some();
+        let is_balance = form.balance;
         let mut save = false;
         let mut cancel = false;
         let mut closed = false;
@@ -1307,8 +1379,15 @@ impl GuiApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(560.0);
+                let title = if is_balance {
+                    "编辑余额记录"
+                } else if is_edit {
+                    "编辑订阅"
+                } else {
+                    "新增订阅"
+                };
                 ui.horizontal(|ui| {
-                    ui.label(btxt(if is_edit { "编辑订阅" } else { "新增订阅" }, 19.0, p.ink));
+                    ui.label(btxt(title, 19.0, p.ink));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if close_button(ui, p) {
                             closed = true;
@@ -1316,9 +1395,33 @@ impl GuiApp {
                     });
                 });
                 ui.add_space(4.0);
-                ui.label(rtxt("带 * 为必填项；价格仅本地记录，不参与花费计算", 12.0, p.sub));
+                if is_balance {
+                    ui.label(rtxt(
+                        "余额型记录：余额与累计消费由「同步账号」更新，这里可改名称、服务商与备注",
+                        12.0,
+                        p.sub,
+                    ));
+                } else {
+                    ui.label(rtxt("带 * 为必填项；价格仅本地记录，不参与花费计算", 12.0, p.sub));
+                }
                 ui.add_space(16.0);
 
+                if is_balance {
+                    // 不用 Grid：两列直接横排，避免 Grid 首帧列宽测量把 271 宽的输入框压窄
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        field(ui, p, "名称 *", |ui| {
+                            text_input(ui, &mut form.name, "如 DeepSeek 余额", 271.0);
+                        });
+                        field(ui, p, "服务商", |ui| {
+                            text_input(ui, &mut form.service, "如 DeepSeek", 271.0);
+                        });
+                    });
+                    ui.add_space(14.0);
+                    field(ui, p, "备注", |ui| {
+                        text_input(ui, &mut form.note, "可选，如充值记录说明", 560.0);
+                    });
+                } else {
                 egui::Grid::new("sub_form_grid")
                     .num_columns(2)
                     .spacing([18.0, 14.0])
@@ -1388,6 +1491,7 @@ impl GuiApp {
                 field(ui, p, "备注", |ui| {
                     text_input(ui, &mut form.note, "可选，如优惠信息 / 取消原因", 560.0);
                 });
+                }
 
                 if !form.error.is_empty() {
                     ui.add_space(14.0);
@@ -1541,7 +1645,12 @@ impl GuiApp {
 // ---------------------------------------------------------------------------
 
 fn record_card(ui: &mut Ui, p: &Palette, s: &Subscription, days: i64) -> Option<CardAction> {
-    let (st, col, soft) = status_of(days, p);
+    let is_balance = s.is_balance();
+    let (st, col, soft) = if is_balance {
+        ("余额", p.teal, soft_of(p.teal))
+    } else {
+        status_of(days, p)
+    };
     let mut action: Option<CardAction> = None;
     let resp = egui::Frame::new()
         .fill(p.card)
@@ -1556,7 +1665,12 @@ fn record_card(ui: &mut Ui, p: &Palette, s: &Subscription, days: i64) -> Option<
                 let (r, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
                 let painter = ui.painter().clone();
                 painter.rect_filled(r, CornerRadius::same(12), soft);
-                painter.text(r.center(), Align2::CENTER_CENTER, avatar_letter(s), f_bold(16.0), col);
+                let tile_text = if is_balance {
+                    "¥".to_string()
+                } else {
+                    avatar_letter(s)
+                };
+                painter.text(r.center(), Align2::CENTER_CENTER, tile_text, f_bold(16.0), col);
                 ui.add_space(12.0);
 
                 // 中部：名称 + 状态徽章 / meta chips / 备注
@@ -1575,20 +1689,31 @@ fn record_card(ui: &mut Ui, p: &Palette, s: &Subscription, days: i64) -> Option<
                         ui.add_space(7.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                            if !s.service.is_empty() {
-                                chip(ui, p, &s.service);
+                            if is_balance {
+                                // 余额型（DeepSeek 等）：服务商 + 充值余额 + 最后同步
+                                if !s.service.is_empty() {
+                                    chip(ui, p, &s.service);
+                                }
+                                chip(ui, p, "充值余额");
+                                if !s.updated_at.is_empty() {
+                                    chip(ui, p, &format!("最后同步 {}", s.updated_at));
+                                }
+                            } else {
+                                if !s.service.is_empty() {
+                                    chip(ui, p, &s.service);
+                                }
+                                if !s.plan.is_empty() {
+                                    chip(ui, p, &format!("套餐 {}", s.plan));
+                                }
+                                if let Some(c) = s.cycle {
+                                    chip(ui, p, c.zh());
+                                }
+                                let pr = price_text(s);
+                                if !pr.is_empty() {
+                                    chip(ui, p, &pr);
+                                }
+                                chip(ui, p, if s.auto_renew { "自动续费" } else { "不自动续费" });
                             }
-                            if !s.plan.is_empty() {
-                                chip(ui, p, &format!("套餐 {}", s.plan));
-                            }
-                            if let Some(c) = s.cycle {
-                                chip(ui, p, c.zh());
-                            }
-                            let pr = price_text(s);
-                            if !pr.is_empty() {
-                                chip(ui, p, &pr);
-                            }
-                            chip(ui, p, if s.auto_renew { "自动续费" } else { "不自动续费" });
                         });
                         if !s.note.is_empty() {
                             ui.add_space(5.0);
@@ -1597,27 +1722,49 @@ fn record_card(ui: &mut Ui, p: &Palette, s: &Subscription, days: i64) -> Option<
                     },
                 );
 
-                // 右侧：到期日块 + 倒计时胶囊 + 操作按钮组
+                // 右侧：订阅型＝到期日块 + 倒计时胶囊 + 续费/编辑/删除；余额型＝大号余额 + 累计消费 + 编辑/删除（无到期日/无续费）
                 ui.with_layout(egui::Layout::top_down(Align::RIGHT), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(rtxt("到期日", 11.0, p.muted));
-                    ui.label(btxt(&s.expire, 16.0, col));
-                    ui.add_space(1.0);
-                    pill(ui, &days_text(days), col, soft, 11.5);
-                    ui.add_space(6.0);
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if button_sized(ui, "删除", BtnKind::OutlineDanger, true, 28.0, 9.0, 12.0) {
-                            action = Some(CardAction::Delete(s.id.clone(), s.name.clone()));
+                    if is_balance {
+                        ui.label(rtxt("充值余额", 11.0, p.muted));
+                        ui.label(btxt(&balance_text(s), 20.0, col));
+                        if let Some(ts) = &s.total_spent {
+                            ui.label(rtxt(
+                                format!("累计消费 {}", money_text(ts, &s.currency)),
+                                11.5,
+                                p.sub,
+                            ));
                         }
-                        ui.add_space(2.0);
-                        if button_sized(ui, "编辑", BtnKind::Outline, true, 28.0, 9.0, 12.0) {
-                            action = Some(CardAction::Edit(s.clone()));
-                        }
-                        ui.add_space(2.0);
-                        if button_sized(ui, "续费", BtnKind::SoftAccent, true, 28.0, 9.0, 12.0) {
-                            action = Some(CardAction::Renew(s.id.clone()));
-                        }
-                    });
+                        ui.add_space(6.0);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if button_sized(ui, "删除", BtnKind::OutlineDanger, true, 28.0, 9.0, 12.0) {
+                                action = Some(CardAction::Delete(s.id.clone(), s.name.clone()));
+                            }
+                            ui.add_space(2.0);
+                            if button_sized(ui, "编辑", BtnKind::Outline, true, 28.0, 9.0, 12.0) {
+                                action = Some(CardAction::Edit(s.clone()));
+                            }
+                        });
+                    } else {
+                        ui.label(rtxt("到期日", 11.0, p.muted));
+                        ui.label(btxt(&s.expire, 16.0, col));
+                        ui.add_space(1.0);
+                        pill(ui, &days_text(days), col, soft, 11.5);
+                        ui.add_space(6.0);
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if button_sized(ui, "删除", BtnKind::OutlineDanger, true, 28.0, 9.0, 12.0) {
+                                action = Some(CardAction::Delete(s.id.clone(), s.name.clone()));
+                            }
+                            ui.add_space(2.0);
+                            if button_sized(ui, "编辑", BtnKind::Outline, true, 28.0, 9.0, 12.0) {
+                                action = Some(CardAction::Edit(s.clone()));
+                            }
+                            ui.add_space(2.0);
+                            if button_sized(ui, "续费", BtnKind::SoftAccent, true, 28.0, 9.0, 12.0) {
+                                action = Some(CardAction::Renew(s.id.clone()));
+                            }
+                        });
+                    }
                 });
             });
         });
@@ -1692,22 +1839,29 @@ impl eframe::App for GuiApp {
             .subscriptions
             .iter()
             .map(|s| {
-                let d = days_left(&today_s, &s.expire);
+                // 余额型无到期日：days 用哨兵最大值，排序时稳定落在订阅型之后（列表底部）
+                let d = if s.is_balance() {
+                    i64::MAX
+                } else {
+                    days_left(&today_s, &s.expire)
+                };
                 (s.clone(), d)
             })
             .collect();
         rows_all.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.id.cmp(&b.0.id)));
 
         let total = rows_all.len();
-        let expired = rows_all.iter().filter(|(_, d)| *d < 0).count();
-        let due_today = rows_all.iter().filter(|(_, d)| *d == 0).count();
-        let soon = rows_all.iter().filter(|(_, d)| *d > 0 && *d <= WARN_DAYS).count();
-        let normal = total - expired - due_today - soon;
+        let subs: Vec<&(Subscription, i64)> = rows_all.iter().filter(|(s, _)| !s.is_balance()).collect();
+        let expired = subs.iter().filter(|(_, d)| *d < 0).count();
+        let due_today = subs.iter().filter(|(_, d)| *d == 0).count();
+        let soon = subs.iter().filter(|(_, d)| *d > 0 && *d <= WARN_DAYS).count();
+        let normal = subs.len() - expired - due_today - soon;
+        let balance_n = total - subs.len();
 
         // 先按当前筛选/关键词算一遍（工具栏点击后下一帧立即反映；egui 交互后会自动重绘）
         let filtered: Vec<(Subscription, i64)> = rows_all
             .iter()
-            .filter(|(s, d)| self.filter.matches(*d) && matches_query(s, &self.query))
+            .filter(|(s, d)| self.filter.matches(s, *d) && matches_query(s, &self.query))
             .cloned()
             .collect();
 
@@ -1721,7 +1875,7 @@ impl eframe::App for GuiApp {
             .show(ui, |ui| {
                 self.top_bar(ui, &p, &ctx);
                 ui.add_space(12.0);
-                self.kpi_row(ui, &p, total, expired, due_today, soon, normal);
+                self.kpi_row(ui, &p, total, expired, due_today, soon, normal, balance_n);
                 ui.add_space(12.0);
                 self.toolbar(ui, &p, &today_s, filtered.len());
                 ui.add_space(12.0);
