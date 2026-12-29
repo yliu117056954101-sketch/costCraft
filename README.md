@@ -1,9 +1,9 @@
 # costCraft · 个人 AI 订阅到期监测与记录（Rust）
 
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
-- **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**工具，Rust 编写，本地 JSON 存储
+- **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
 - **遵循规范**：[PES 协同模式](PES协同模式/README_PES协同模式.md)（`PES协同模式/` 为 junction → `D:\_workspace\_liuyang\.experts\PES`）
-- **当前状态**：2026-12-29 **M1 已完成**（v0.1.0，CLI）
+- **当前状态**：2026-12-29 **M2 已完成**（v0.2.0，桌面端 + CLI）
 
 ## 一、目标与当前范围
 
@@ -16,7 +16,7 @@
 | 续费记录 | ✅ M1 | `renew <id>` 按周期推进到期日并追加历史记录（`--to` 可显式改期）；月末锚定不漂移（1/31 +1 月 → 2/28，再 +1 月回 3/31） |
 | 备份导出 | ✅ M1 | `export <文件>` 导出 JSON；数据文件原子写（临时文件替换） |
 | 花费计算 | ⏳ 暂缓 | 后续按需做：月均/年化、已花费累计、多币种折算 |
-| 图形界面 | ⏳ 暂缓 | 当前为命令行；后续需要再按 egui 桌面补 |
+| 桌面端（GUI） | ✅ M2 | 原生 egui/eframe 窗口（不依赖 WebView）：汇总卡片、状态筛选、订阅卡片列表、新增/编辑弹窗、续费、删除确认；窗口图标/标题栏/任务栏同源
 
 ## 二、借鉴的 GitHub 同类型项目（只读借鉴思路，未复制代码）
 
@@ -32,6 +32,10 @@
 > 说明：以上仅阅读 README/功能说明提炼数据模型与交互口径；AGPL 项目未复制任何源码，本项目代码为独立实现（仅依赖 `serde` / `serde_json`）。
 
 ## 三、用法
+
+**桌面端**：双击 `deliverables\costCraft.exe`（或桌面快捷方式 `costCraft.lnk`）打开窗口：顶部 5 张汇总卡片（全部记录 / 已过期 / 今天到期 / 临期 ≤7 天 / 正常）、状态筛选（全部 / 已过期 / 临期 / 正常）、订阅卡片列表（状态徽章、名称、服务商·套餐·周期·价格·自动续费、到期日与剩余天数、备注）、右上「＋ 新增订阅」弹窗表单（名称*、服务商、套餐、价格/币种、周期、起始日、到期日*、自动续费、备注）、每条「续费 / 编辑 / 删除」按钮；窗口从别的应用切回时自动重读本地数据。桌面端与 CLI 共用同一份 `subscriptions.json`。
+
+**命令行**：带子命令运行同一个 exe（如 `costCraft.exe list`、`costCraft.exe add ...`）。
 
 构建：`scripts\build.ps1`（debug）或 `scripts\build.ps1 -Release`（release → `deliverables/costCraft.exe`）；等价命令 `RUSTC_STAGE=1 cargo build --release`。
 
@@ -87,7 +91,8 @@ costCraft renew 1
 ## 五、目录结构（PES 标准英文六件套）
 
 - `PES协同模式/`：目录 junction → `D:\_workspace\_liuyang\.experts\PES`
-- `src/`：`main.rs`（CLI 命令与表格输出）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
+- `src/`：`main.rs`（入口：无参数 → GUI；带子命令 → CLI 命令与表格输出）、`gui.rs`（egui/eframe 桌面端）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
+- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`build.rs` 嵌入 PE 图标与版本资源（v0.2.0 / LIUYANG / costCraft）
 - `memory/`：项目台账 `MEMORY.md`；`backup/`：`版本备份台账.md`；`scripts/`：`build.ps1` + `README_scripts.md`
 - `data/`：`subscriptions.example.json`（样例）；真实数据不入库
 - `deliverables/`：`costCraft.exe`（release，v0.1.0）
@@ -104,5 +109,6 @@ costCraft renew 1
 
 - [x] M0 建项（2026-12-29）：序列号 `15c057a5`、专家包、英文六件套骨架、junction、git 首次提交
 - [x] M1 记录 + 到期检测（2026-12-29，v0.1.0）：Rust CLI（`add/list/check/renew/show/remove/export`）；本地 JSON 原子写；日期算法单元测试 4 项全过；release exe 339,968 B（sha256 `4dbc2072…`）；冒烟测试覆盖添加中文名/过期/临期/续费/改期/删除/导出
-- [ ] M2（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
-- [ ] M3（待定）提醒 / GUI（按需）
+- [x] M2 桌面端（2026-12-29，v0.2.0）：`src/gui.rs` egui/eframe 原生窗口（汇总卡片/筛选/卡片列表/新增编辑弹窗/续费/删除确认/聚焦重载）；同一 exe 无参数进 GUI、带参数走 CLI；应用图标（`scripts/gen_icon.py` + `build.rs` 嵌入）+ 版本资源；桌面快捷方式 `costCraft.lnk`；release exe 6,732,288 B（sha256 `aa11ff9b…`）；截图核对主界面与新增弹窗
+- [ ] M3（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
+- [ ] M4（待定）提醒通知 / 托盘等（按需）

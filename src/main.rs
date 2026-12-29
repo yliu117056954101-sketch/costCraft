@@ -1,8 +1,10 @@
-//! costCraft：个人 AI 付费订阅到期监测与记录（Rust CLI，本地 JSON）。
-//! 当前范围（M1）：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）；花费计算暂不做（仅保留价格字段记录）。
+//! costCraft：个人 AI 付费订阅到期监测与记录（Rust，原生 egui 桌面端 + CLI，本地 JSON）。
+//! 无参数启动 → 桌面端（GUI）；带子命令 → 命令行。
+//! 当前范围：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）；花费计算暂不做（仅保留价格字段记录）。
 //! 用法：costCraft <add|list|check|renew|remove|show|export|help> ...
 
 mod date;
+mod gui;
 mod model;
 
 use model::{Cycle, Db, RenewRecord, Subscription};
@@ -13,7 +15,11 @@ const DEFAULT_WARN_DAYS: i64 = 7;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        print_help();
+        // 无参数 → 桌面端（双击 exe 即进入图形界面）
+        if let Err(e) = gui::run_gui() {
+            eprintln!("启动桌面端失败: {}", e);
+            std::process::exit(1);
+        }
         return;
     }
     let code = match args[0].as_str() {
