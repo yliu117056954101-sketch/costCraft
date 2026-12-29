@@ -249,3 +249,24 @@
   - 未动真实 `%APPDATA%\costCraft\` 与 `deliverables\costCraft-data\`（测试全在 `data/private/cost-m8` 副本）。
 - **产物**：`src/cost.rs`、`src/main.rs`、`src/gui.rs`、`Cargo.toml`/`Cargo.lock`、`assets/preview_main.png`、`README.md`（含「四·补2、M8 月度支出趋势」）、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.9.0，gitignored）。
 - **遗留/说明**：预计基于「自动续费按当前周期持续」假设（实际可能涨价/降档/取消）；预计不含「今天之后、本月内」的剩余扣费（从下个月起算）；趋势含起始当月扣费（k=0），与 M7 保守累计（从第 1 期起）数字可能略差，属口径设计；汇率手动维护不联网；GUI 图表固定 6+6（CLI 可调）。
+
+## 2026-12-29 M9 发布到 GitHub（v0.9.0）
+
+- **需求**：老大在多选中明确选择「发布到 GitHub」（视为授权对外发布）。
+- **脱敏（发布前必做）**：逐个检查 `git ls-files` 全部被跟踪文件，搜真实个人订阅数据——命中并脱敏：
+  - `README.md`：M3/M5a 里程碑条目中的真实到期日（`2027-01-25`→`2027-03-01`、`2027-01-05`→`2027-02-01`、`2027-01-15`→`2027-02-15`）与真实金额（`PHP 982.14`→`PHP 500.00`）替换为虚构示例值；
+  - `memory/MEMORY.md`：M3/M5a/M6 条目中同上日期与金额脱敏 + `C:\Users\yliu1\` 路径替换为 `C:\Users\<user>\`；
+  - `src/cost.rs`：`parse_price_cents` 测试值 `982.14`→`500.00`（断言值同步改 `98_214`→`50_000`）；
+  - `src/sync.rs`：doc comment 金额示例 `982.14`→`500.00`；
+  - `data/subscriptions.example.json`：`expire 2027-01-05`→`2027-02-01`（与真实 Google 到期日撞车）；
+  - `src/model.rs`：测试 `expire 2027-01-05`→`2027-02-01`；
+  - 脱敏后复查（`git grep` 逐关键词）全部无命中；`cargo test` 57 项全过、`cargo build --release` 零告警（sha256 不变 5e13806b…，因脱敏只改了 test/comment/json 文件，非 test 代码不变）；脱敏提交 `07c6320`。
+- **建仓推送**：GitHub 账号 `yliu117056954101-sketch`，认证走本机 Git Credential Manager（`git credential fill` 取 gho_ token，repo scope）。REST API 创建 Public 仓库 `yliu117056954101-sketch/costCraft`（description：「个人 AI 订阅到期监测与花费计算（原生 Rust + egui，本地数据不上传）」）；`git remote add origin` + `git push -u origin main`（HEAD `07c6320…`）；打附注标签 `v0.9.0` 并推送；`git ls-remote` 验证 HEAD 与标签号一致。
+- **README 下载入口**：顶部加「**下载（最新版 v0.9.0）**：[Releases · costCraft.exe](…)（x64 单文件免安装；也可源码 cargo build --release 自建）」，提交 `60da5e1` 并推送。
+- **Release**：REST API 创建 Release `v0.9.0`（非 draft，名称「costCraft v0.9.0」），body 含项目简介 / 功能列表 / 已知限制 / 下载与运行说明 / SHA-256 / MIT License / 数据隐私；上传附件 `costCraft.exe`（7,618,048 B）——验证下载 URL HTTP 200 + Content-Length 一致；Releases 列表核对 tag/assets/state=published。
+- **产物 URL**：
+  - 仓库：https://github.com/yliu117056954101-sketch/costCraft
+  - Release：https://github.com/yliu117056954101-sketch/costCraft/releases/tag/v0.9.0
+  - 附件下载：https://github.com/yliu117056954101-sketch/costCraft/releases/download/v0.9.0/costCraft.exe
+- **HEAD / 标签**：HEAD = `60da5e1`（README 下载入口提交）；标签 `v0.9.0` 指向 `07c6320`（脱敏后 HEAD，与发布 exe 一致）。
+- **遗留**：GitHub Pages 未配置（暂不需要）；后续版本发版流程 = 版本号 → 脱敏复查 → build → 创建 Release → 上传附件 → 推送。
