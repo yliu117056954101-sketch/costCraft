@@ -104,3 +104,27 @@
   - release 交付物：`deliverables/costCraft.exe` 7,334,912 B，sha256 `66101e92cc20d00c25f818efdcc3dedf3aa4d5d53c00b532e87cb6527feb562c`，FileVersion/ProductVersion 0.3.2.0，PE Subsystem 2（GUI），`ExtractIconExW` 1 组图标；旧 0.3.1 未被占用直接覆盖（未产生新备份）。
 - **产物**：`src/{model,sync,webprobe,gui}.rs`、`Cargo.toml`/`Cargo.lock`、`.gitignore`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.3.2，gitignored）、`deliverables/costCraft-data/web`（播种，gitignored）、`%LOCALAPPDATA%\costCraft\web`（播种，库外）。
 - **未能验证/遗留**：工具沙箱里没有用「真实 `%APPDATA%`/`%LOCALAPPDATA%`（不覆盖环境变量）」直接跑 `sync`（会读写老大真实 `%APPDATA%\costCraft\subscriptions.json`，按纪律禁止），故默认路径是用 fake-env 覆盖环境变量等价验证；老大机器上 LocalAppData 路径是否一次成功待其点击确认（失败会自动退到 exe 旁 `deliverables\costCraft-data\web`，已播种）。
+
+
+## 2026-12-29 M4 桌面端界面改版（v0.4.0）
+
+- **需求**：老大「参考 Dribbble / Awwwards / Behance 的视觉与交互水准，优化 costCraft 桌面端 UI」；功能（增删改查/续费/同步账号/刷新/筛选/弹窗校验）全部保留，不破坏既有 sync 候选/数据回退/GUI 子系统/图标版本资源。
+- **改动（仅 `src/gui.rs` 重写 + `Cargo.toml` 版本 + 文档/预览图）**：
+  - 设计 token（`Palette`）：画布 `#F3F5F9`、卡片白、发丝边 `#E5E8F0`（hover `#C9D2E6`）、墨色 `#141A2E` / 次要 `#6B7385` / 占位 `#9AA1B2`、主色 `#3B63E8`（hover `#2F4FC4`、浅底 `#E7ECFC`）、状态色 绿 `#1E9E6A` / 琥珀 `#D9820C` / 今天到期蓝 = 主色 / 红 `#DC4C4C`（徽章浅底＝该色 12% 混白）；阴影 `card_shadow/modal_shadow/toast_shadow`。
+  - 字体：`setup_fonts` 同时载入 `msyh.ttc`（常规 `cjk`，Proportional 首位）与 `msyhbd.ttc`（粗体 `cjk_bold`，注册为独立 `FontFamily::Name("cjk_bold")`；缺失回退常规，全缺回退 egui 默认字体保证 Family 可解析）；`btxt()/rtxt()` + `f_bold/f_reg`；粗体用于品牌 24、KPI 数字 28、卡片名/日期 16、按钮、弹窗标题 19；正文 13、辅助 11–12.5。
+  - 顶栏：38×38 图标（`include_bytes!("../assets/icon_64.rgba")` → `ColorImage::from_rgba_unmultiplied` → `load_texture`，`Image::corner_radius(10)`）+ `costCraft` 粗体 + 小徽标「本地存储 · 数据不上传」；右侧 刷新（幽灵）/ 同步账号（次要，同步中显示「同步中…」禁用）/ ＋ 新增订阅（主色主按钮）。
+  - KPI：5 张可点卡（色点 + 小标签 + 28 粗体数字），点击切 `Filter`，选中主色 1.5px 描边 + 浅底，hover 浅底 + 手型。
+  - 筛选模型改为 `Filter { All, Expired, DueToday, Soon, Normal }`（临期 = 0<d≤7，修掉旧版 临期含过期/今日 的串档）；分段控件（白底+轻阴影+主色粗体字/未选灰字 hover 变深）；搜索框（自绘放大镜 + 无框 TextEdit + × 清除，按 name/service/plan/note 大小写不敏感过滤）；右侧「N 条」+「今天 YYYY-MM-DD」。
+  - 记录卡片：圆角 14 + 内边距 16×12 + 轻阴影 + hover 主色描边叠加；左侧 40×40 状态色头像块（服务商首字母/名称首字）+ 名称粗体 16 + 状态胶囊；meta 改灰底 chips（服务商 / 套餐 xxx / 周期 / 价格+币种 / 自动续费·不自动续费）；备注单独一行灰字；右侧 到期日标签 + 彩色日期 16 粗 + 倒计时胶囊 + 续费（SoftAccent）/ 编辑（Outline）/ 删除（OutlineDanger，hover 红底红字）自绘按钮组；整卡不可点，按钮显式操作。
+  - 弹窗：改用 `egui::Modal`（自带墨色半透明遮罩、拦截背景点击、Esc/点遮罩关闭），自定义圆角 16 白卡 + 阴影；新增/编辑＝「标签在上、输入在下」两列 Grid（列宽 271 铺满 560：名称* 服务商 / 套餐 价格+币种 / 计费周期 起始日 / 到期日* 自动续费自绘开关），备注移出 Grid 整行宽 560；输入框圆角 8、内边距 10×7、聚焦主色边（全局 TextEdit 样式）；错误＝浅红底条 + 圆形「!」；底部右对齐 取消/保存；删除确认＝红色「!」圆标 + 标题 + 红色实底「确认删除」。
+  - Toast：右下角 `Area` 浮层（Foreground、interactable(false)）胶囊，绿/红圆点 + 文案，`Toast { msg, ok, until }` 约 4 秒自动消失（每帧 `request_repaint_after`，不阻塞）；同步中/结果、刷新、保存、续费、删除均走 Toast；不再挤占布局。
+  - 空状态（圆形「＋」插画 + 引导 + 「＋ 新增第一条订阅」）与无匹配状态（放大镜圆标 + 「清除筛选」）。
+  - 窗口默认 960×688、最小 820×560；开发开关保留 `COSTCRAFT_GUI_PREVIEW=add`（新增）并扩展 `edit|confirm|toast|toast_err|formerr`、`COSTCRAFT_GUI_QUERY`。
+  - `assets/preview_main.png`（主界面预览，合成数据截图，~115 KB）入库供 README 展示。
+- **验证**：
+  - `cargo test` 16/16 全过；`cargo build`、`cargo build --release` 零告警。
+  - 合成数据 `data/private/gui-m4/subscriptions.json`（CLI `add` 生成，5 条：过期 Lumen Notes 2026-12-20 / 今天 Orbit Mail 2026-12-29 / 临期 CloudCanvas 2027-01-03 / 正常 ChatGPT Plus 2027-01-25 月付 PHP 982.14 不自动续费 / 正常 Claude Pro 2027-06-15 年付 CNY 488 自动续费），KPI 5/1/1/1/2。
+  - 截图（`data/private/gui-m4/`，Python `PrintWindow(hwnd,hdc,2)` + PID 查找 + `WM_CLOSE`，不动鼠标）：`shot_main.png`（主界面：粗体品牌/KPI/卡片名可见、KPI 选中描边浅底、分段+搜索+计数+今日同行、3 张完整卡片 + 第 4 张滚动可见、无缺字无重叠）、`shot_add.png`（新增弹窗两列布局、备注整行、开关、按钮右对齐）、`shot_edit.png`（编辑回填）、`shot_add_error.png`（浅红错误条）、`shot_confirm.png`（删除确认）、`shot_empty.png`（空状态）、`shot_nomatch.png`（搜索 zzz → 无匹配 + 清除筛选）、`shot_toast.png` / `shot_toast_err.png`（右下角浮动胶囊，长文案不溢出）、`shot_main_min.png`（820×560 最小宽：顶栏三按钮同行不挤、KPI/工具行/卡片不换行不裁切）、`shot_main_release.png`（release GUI 与 debug 渲染一致，退出码 0）。逐张 `ViewImage` 自检通过。
+  - release：`deliverables/costCraft.exe` 7,350,272 B，sha256 `9e4ba2a5bbff2ba249c8d9ddb60e76417471a6693a467c8164ac1d528ae33db1`，FileVersion/ProductVersion 0.4.0.0，PE Subsystem 2（GUI），`ExtractIconExW` 1 组；旧 0.3.2 未被占用直接覆盖。release `help | head -3` 输出 v0.4.0（rc 0）；`COSTCRAFT_DATA_DIR=...\web-probe sync`「未变 2」rc 0。
+- **产物**：`src/gui.rs`、`Cargo.toml`/`Cargo.lock`、`assets/preview_main.png`、`README.md`（含「五·补、M4 界面设计规范」）、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.4.0，gitignored）。
+- **遗留/未验证**：hover 态、按钮点击/弹窗保存/续费/删除等交互路径无法在无鼠标自动化里逐一点击，仅通过代码走查 + 现有逻辑未改 + 预览开关渲染核对；`PrintWindow` 截图看不到系统标题栏以外的悬停效果；无背景模糊（egui 不支持）。

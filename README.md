@@ -3,7 +3,7 @@
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
 - **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
 - **遵循规范**：[PES 协同模式](PES协同模式/README_PES协同模式.md)（`PES协同模式/` 为 junction → `D:\_workspace\_liuyang\.experts\PES`）
-- **当前状态**：2026-12-29 **M3.2 已完成**（v0.3.2，账号同步 + 桌面端 + CLI；release 为 Windows GUI 子系统；WebView2 配置改 LocalAppData/ exe 旁回退，数据目录三级回退）
+- **当前状态**：2026-12-29 **M4 已完成**（v0.4.0，桌面端界面改版：新视觉系统 / 粗体字体层级 / 可点 KPI / 搜索 / 卡片与弹窗重做）
 
 ## 一、目标与当前范围
 
@@ -35,7 +35,16 @@
 
 ## 三、用法
 
-**桌面端**：双击 `deliverables\costCraft.exe`（或桌面快捷方式 `costCraft.lnk`）打开窗口：顶部 5 张汇总卡片（全部记录 / 已过期 / 今天到期 / 临期 ≤7 天 / 正常）、状态筛选（全部 / 已过期 / 临期 / 正常）、订阅卡片列表（状态徽章、名称、服务商·套餐·周期·价格·自动续费、到期日与剩余天数、备注）、右上「＋ 新增订阅」弹窗表单（名称*、服务商、套餐、价格/币种、周期、起始日、到期日*、自动续费、备注）、每条「续费 / 编辑 / 删除」按钮；窗口从别的应用切回时自动重读本地数据。桌面端与 CLI 共用同一份 `subscriptions.json`。
+**桌面端**：双击 `deliverables\costCraft.exe`（或桌面快捷方式 `costCraft.lnk`）打开窗口（默认 960×688，最小 820×560）：
+
+- **顶栏**：应用图标 + 粗体 `costCraft` + 「本地存储 · 数据不上传」小徽标；右侧 `刷新`（幽灵按钮）、`同步账号`（次要按钮，同步中显示「同步中…」并禁用）、`＋ 新增订阅`（主色主按钮）。
+- **KPI 统计卡（可点击筛选）**：全部记录 / 已过期 / 今天到期 / 临期 ≤7 天 / 正常，色点 + 小标签 + 大号粗体数字；点卡片直接切换下方筛选（选中项主色描边 + 浅底），与分段控件联动。
+- **工具行**：左侧分段筛选（全部 / 已过期 / 今天到期 / 临期 / 正常，选中白底 + 主色粗体字）；中间搜索框按名称 / 服务商 / 套餐 / 备注即时过滤（带 × 清除）；右侧「N 条」+「今天 YYYY-MM-DD」。
+- **记录卡片**：左侧状态色头像块（服务商首字母/首字）+ 名称（粗体）+ 状态徽章；第二行 meta 改灰底 chips（服务商 / 套餐 / 周期 / 价格+币种 / 自动续费·不自动续费）；备注单独一行；右侧「到期日」标签 + 彩色日期 + 倒计时胶囊（还有 N 天 / 已过 N 天 / 今天到期）+「续费（浅主色底）/ 编辑（描边）/ 删除（描边，悬停变红）」按钮组；卡片悬停时主色描边微亮。
+- **弹窗**：遮罩（墨色半透明）+ 圆角 16 白卡 + 阴影；新增/编辑为「标签在上、输入在下」两列网格（名称* 服务商 / 套餐 价格+币种 / 计费周期 起始日 / 到期日* 自动续费开关 / 备注整行），右上 × 关闭，校验错误为浅红底小条，底部右对齐 `取消` / `保存`；删除确认为同风格卡片 + 红色实底「确认删除」。`Esc` 或点遮罩可关闭弹窗。
+- **Toast**：右下角浮动胶囊（绿点成功 / 红点失败 + 文案），不占布局不顶动内容，约 4 秒自动消失；同步进度/结果同样走 Toast。
+- **空状态**：无记录时居中圆形「＋」插画 + 引导 + 主按钮「＋ 新增第一条订阅」；筛选/搜索无结果时显示「没有匹配的记录」+「清除筛选」。
+- 窗口从别的应用切回时自动重读本地数据；桌面端与 CLI 共用同一份 `subscriptions.json`。界面预览见 `assets/preview_main.png`（合成测试数据截图）。
 
 **同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，依次打开 ChatGPT 账单页（`https://chatgpt.com/settings/billing`）与 Google 订阅页（`https://myaccount.google.com/subscriptions`），读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
 - 首次使用需在弹出窗口里自己登录一次（ChatGPT 与 Google 各一次；密码/验证码不经过程序）；登录态存于 WebView2 用户数据目录（独立于日常浏览器，跨进程复用，无需重复登录）。默认位置 `%LOCALAPPDATA%\costCraft\web`（本地缓存，不放 Roaming——实测 `%APPDATA%\Roaming\costCraft\web` 会报 `0x800700AA 请求的资源在使用中`），第一候选创建失败时自动回退到 `<exe目录>\costCraft-data\web`；设了 `COSTCRAFT_DATA_DIR` 时只有 `<数据目录>\web`。
@@ -80,7 +89,7 @@ costCraft sync
   - 读（`load_db`）：在候选目录里找存在的 `subscriptions.json`，取 mtime 最新的一份（同 mtime 取靠前候选）；都不存在 → 空库；
   - 写（`save_db`）：按候选顺序尝试（建目录 → 写临时文件 → rename 原子替换），第一个成功的落盘并在 `sync` 输出里打印**实际写入路径**；全失败才报错。
   - 内含个人价格/订阅信息，**不入 git**（`deliverables/costCraft-data/` 与 `backup/*.exe` 均已 gitignore）。
-- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）。
+- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|toast_err|formerr` 启动即打开对应弹窗/Toast/表单错误态，`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
 - **样例**：`data/subscriptions.example.json`（虚构数据，入库作 fixture）：3 条（ChatGPT Plus 月付自动续、Gemini Advanced 月付已取消续费、Claude Pro 年付）。
 
 ## 四、数据模型（`subscriptions.json` v1）
@@ -110,11 +119,34 @@ costCraft sync
 
 - `PES协同模式/`：目录 junction → `D:\_workspace\_liuyang\.experts\PES`
 - `src/`：`main.rs`（入口：无参数 → GUI；带子命令 → CLI 命令与表格输出）、`gui.rs`（egui/eframe 桌面端，含「同步账号」按钮）、`sync.rs`（M3 账号同步：`parse_chatgpt` / `parse_google` 纯函数解析 + WebView2 顺序拉取 + 按 `source` 合并入库 + 单测）、`webprobe.rs`（`--web-probe` 调试探针，与 `sync.rs` 共用 WebView2 用户数据目录与 `--no-sandbox`）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
-- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`build.rs` 嵌入 PE 图标与版本资源（v0.3.1 / LIUYANG / costCraft）
+- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`assets/preview_main.png`（v0.4.0 主界面预览，合成数据截图）；`build.rs` 嵌入 PE 图标与版本资源（v0.4.0 / LIUYANG / costCraft）
 - `memory/`：项目台账 `MEMORY.md`；`backup/`：`版本备份台账.md`；`scripts/`：`build.ps1` + `README_scripts.md`
 - `data/`：`subscriptions.example.json`（样例）；真实数据不入库；`data/private/`（gitignored）放实测用数据目录与 WebView2 登录态（`web-probe/web`）
 - `deliverables/`：`costCraft.exe`（release，v0.3.2，GUI 子系统）；`deliverables/costCraft-data/`（exe 旁回退数据/登录态目录，gitignored）；`backup/costCraft-v0.3.0.exe`（旧版快照，不入库）
 - `reference/`：只读参考资料
+
+## 五·补、M4 界面设计规范（设计 token 与截图验收）
+
+> 代码位置：`src/gui.rs`（`Palette` / `setup_fonts` / `apply_style` / 自绘控件 `button_sized`、`pill`、`chip`、`segmented`、`search_box`、`toggle`、`close_button`、`record_card`）。
+
+| 类别 | 取值 |
+|---|---|
+| 画布底 | `#F3F5F9`（冷调浅灰蓝）；卡片 `#FFFFFF`；发丝边 `#E5E8F0`（hover `#C9D2E6`） |
+| 文字 | 正文墨色 `#141A2E`；次要 `#6B7385`；占位/最弱 `#9AA1B2` |
+| 主色 | 靛蓝 `#3B63E8`（hover/按下 `#2F4FC4`）；浅底 `#E7ECFC`（hover `#DBE3FC`） |
+| 状态色 | 正常绿 `#1E9E6A`；临期琥珀 `#D9820C`；今天到期蓝 `#3B63E8`；已过期红 `#DC4C4C`；浅底徽章 = 该色 12% 与白混合（不透明浅色） |
+| 中性底 | 分段轨道 `#E8EBF2`；chips `#F1F3F8` |
+| 字体 | 常规 `C:/Windows/Fonts/msyh.ttc`（Proportional 首位）；粗体 `C:/Windows/Fonts/msyhbd.ttc` 注册为 `FontFamily::Name("cjk_bold")`；缺粗体回退常规，缺全部系统字体时回退 egui 默认字体（保证 Family 可解析） |
+| 字号 | 品牌 24 粗 · 副标题/徽标 11–12.5 常规 · KPI 数字 28 粗 · KPI 标签 12.5 · 卡片名 16 粗 · 到期日期 16 粗 · 正文 13 · 辅助 11–12.5 |
+| 圆角 | 卡片 14 · KPI 卡 14 · 弹窗 16 · 头像块 12 · 按钮 10（小按钮 8）· 输入框 8 · chips 6 · 胶囊 10/全圆 |
+| 阴影 | 卡片 `offset[0,2] blur12` 墨色 6%；弹窗 `offset[0,14] blur48` 墨色 27%；Toast `offset[0,6] blur24` 墨色 16% |
+| 间距 | 面板内边距 上下 18/16 左右 24；顶栏高 54；区块间距 12–14；卡片间距 10；卡片内边距 16×12 |
+| 按钮 | 主按钮（主色填充白字）/ 次要（白底发丝边）/ 幽灵（无底，hover 浅灰底）/ 软按钮（浅主色底主色字）/ 描边 / 描边危险（hover 红底红字）/ 危险实底；标准高 36、小按钮 28 |
+| 交互 | 按钮/可点卡片/分段/关闭/开关 hover 时手型光标；KPI 卡 hover 浅底 + 边框加深；记录卡 hover 主色描边微亮；所有 hover/按下态均自绘，不依赖 egui 默认 Button |
+| Toast | `Area` 浮层（`Order::Foreground`、`interactable(false)`）右下角锚点，约 4 秒自动消失（`Instant` + `ctx.request_repaint_after`） |
+| 弹窗 | `egui::Modal`（自带半透明墨色遮罩 + 拦截背景点击 + 点遮罩/Esc 关闭），自定义圆角 16 白卡 Frame + 阴影 |
+
+**截图验收办法（不占鼠标、不抢前台）**：用 `COSTCRAFT_DATA_DIR=<合成数据目录>` + `COSTCRAFT_TODAY` 启动 GUI（可叠加上述 `COSTCRAFT_GUI_PREVIEW`/`COSTCRAFT_GUI_QUERY`），用 Win32 `PrintWindow(hwnd, hdc, 2 /*PW_RENDERFULLCONTENT*/)` 截取窗口位图（glow/OpenGL 窗口对 `WM_PRINT` 无效，必须 `PrintWindow`），按窗口 PID 找窗口并 `PostMessage(WM_CLOSE)` 关闭；截图与测试数据放 `data/private/gui-m4/`（gitignored），仅主界面预览压缩后放 `assets/preview_main.png` 入库。
 
 ## 六、边界、已知限制与风险
 
@@ -130,7 +162,8 @@ costCraft sync
    - **ChatGPT 周期为推断值**：用最近一笔「已支付」日期与到期日比对（+1 月=月付、+3 月=季付、+12 月=年付），不匹配时记为未设周期。
    - **本机 WebView2 需 `--no-sandbox`**：本机 WebView2 渲染进程沙箱起不来会白屏，`webprobe.rs` / `sync.rs` 在 Windows 下已固定追加该参数。
 5. **桌面端窗口形态（v0.3.1）**：release 为 GUI 子系统，双击只出桌面端主窗口（无黑色控制台）；副作用是从 cmd/PowerShell 直接跑 CLI 时命令可能立即返回提示符（GUI 子系统不阻塞 shell），需要等待或接管道时请用 `start /wait costCraft.exe ...`、`costCraft.exe ... | more` 或重定向到文件。debug 版不受影响。
-6. **后续**：花费计算（月均/年化/已花费累计/多币种折算）、提醒通知等（按需）。
+6. **界面（M4）已知限制**：仅用 egui/eframe 自绘，不引第三方 UI 组件库；遮罩为纯半透明（无背景模糊）；粗体依赖系统 `msyhbd.ttc`（缺失时退回常规字重，层级仍靠字号/颜色区分）；卡片列表超出一屏时滚动查看；窗口最小尺寸 820×560 下已验证顶栏/工具行/卡片不换行不重叠；界面字体全部为系统微软雅黑，不含 emoji/生僻符号（图标均为 painter 自绘，避免豆腐块）；不支持键盘快捷键（除弹窗 Esc 关闭）。
+7. **后续**：花费计算（月均/年化/已花费累计/多币种折算）、提醒通知等（按需）。
 
 ## 七、里程碑
 
@@ -140,5 +173,6 @@ costCraft sync
 - [x] M3 账号同步（2026-12-29，v0.3.0）：`src/sync.rs`（`parse_chatgpt` / `parse_google` 纯函数解析 + WebView2 单窗口顺序拉取 ChatGPT 账单页 → Google 订阅页 + 按 `source` 合并入库）；CLI `sync` 子命令与桌面端顶栏「同步账号」按钮（子进程，不阻塞界面）；`Subscription` 增加 `source` 字段（老数据兼容）；`cargo test` 13 项全过（新增 9 项解析/合并/兼容单测，全部合成 fixture）；端到端实测（已登录 WebView2 配置）：同步出 ChatGPT Plus（已取消自动续订，可用至 2027-01-25，最近已支付 PHP 982.14，月付）与 Google AI Pro (5 TB)（续订日期 2027-01-05 自动续费）两条，重复同步幂等（2 条不变）、改旧到期日后同步正确更新并追加 `sync` 历史且保留备注/起始日；release exe 7,315,968 B（sha256 `4c5e43a9…`，FileVersion 0.3.0.0，`ExtractIconExW` 1 组图标）；GUI 截图核对顶栏含「同步账号」
 - [x] M3.1 消除双击黑框（2026-12-29，v0.3.1）：`src/main.rs` 加 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` + release 入口 `attach_parent_console()`（`AttachConsole(ATTACH_PARENT_PROCESS)` / `CONOUT$`，已有有效管道/重定向句柄时不干预）；`src/gui.rs` 同步子进程加 `CREATE_NO_WINDOW`；PE `Subsystem` 由 3（console）改为 2（GUI）；`cargo test` 13 项全过；release 管道/重定向输出、`sync` 端到端（未变 2）、双击式启动仅 1 个主窗口无控制台窗口均实测通过；release exe 7,316,992 B（sha256 `7e6ca885…`，FileVersion 0.3.1.0，`ExtractIconExW` 1 组图标）；旧 0.3.0 被占用时移至 `backup/costCraft-v0.3.0.exe`
 - [x] M3.2 WebView2 配置改 LocalAppData + 多级回退（2026-12-29，v0.3.2）：修桌面端「同步账号」报 `创建 WebView 失败 … 0x800700AA 请求的资源在使用中`（根因：WebView2 用户数据目录放 `%APPDATA%\Roaming\costCraft\web` 不可靠）。`model.rs` 新增纯函数候选：WebView profile＝`COSTCRAFT_DATA_DIR` 设了则单候选 `<data_dir>/web`，否则 `[%LOCALAPPDATA%\costCraft\web, <exe目录>\costCraft-data\web]`；数据目录＝`COSTCRAFT_DATA_DIR` 或 `[%APPDATA%\costCraft, %LOCALAPPDATA%\costCraft, <exe目录>\costCraft-data]`，`load_db` 取 mtime 最新的 `subscriptions.json`、`save_db` 按序回退并返回实际写入路径（`sync` 打印实际路径）；`sync.rs`/`webprobe.rs` 按候选顺序建 WebView 并打印失败换下一个；`.gitignore` 增 `/deliverables/costCraft-data/`；已把已登录 profile 播种到 `%LOCALAPPDATA%\costCraft\web`（986 文件 / 76,804,745 B）与 `deliverables/costCraft-data/web`（986 文件 / 75M）。`cargo test` 16 项全过（新增 3 项：候选顺序、save 回退、load 取最新 mtime）；e2e：`COSTCRAFT_DATA_DIR` 单候选 `sync`「未变 2」、默认候选 LocalAppData 路径「未变 2」、第一 web 候选失败自动回退 exe 旁成功、数据目录第一候选不可写时写到第二候选；release exe 7,334,912 B（sha256 `66101e92…`，FileVersion 0.3.2.0，PE Subsystem 2，`ExtractIconExW` 1 组图标）
-- [ ] M4（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
-- [ ] M5（待定）提醒通知 / 托盘等（按需）
+- [x] M4 桌面端界面改版（2026-12-29，v0.4.0）：参考 Dribbble / Awwwards / Behance 视觉与交互水准重做 `src/gui.rs`（功能全保留）——墨蓝 #3B63E8 + 琥珀设计 token、冷调浅灰蓝画布 #F3F5F9 + 纯白卡片 + 发丝边 #E5E8F0 + 轻阴影；微软雅黑常规 `msyh.ttc` + 粗体 `msyhbd.ttc` 注册为独立 Family `cjk_bold`（粗体标题 24 / KPI 数字 28 / 卡片名 16 / 正文 13 / 辅助 12）；顶栏图标 + 品牌 + 小徽标 + 三按钮；5 张可点 KPI 卡（选中主色描边浅底）；分段筛选 + 即时搜索 + 计数 + 今日；chips 记录卡片 + 状态色头像块 + 倒计时胶囊 + 续费/编辑/删除按钮组；`egui::Modal` 表单（标签在上两列网格、开关、错误浅红条）与删除确认；右下角 4 秒自动消失 Toast；空状态/无匹配引导；默认 960×688 最小 820×560。`cargo test` 16 项全过、debug/release 零告警；合成数据（5 条覆盖 4 状态）截图核对主界面/新增/编辑/表单错误/删除确认/空状态/无匹配/Toast（成功+失败）/最小宽度，全部无缺字、无重叠；release exe 7,350,272 B（sha256 `9e4ba2a5…`，FileVersion 0.4.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 与 `sync`（未变 2）回归通过
+- [ ] M5（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
+- [ ] M6（待定）提醒通知 / 托盘等（按需）
