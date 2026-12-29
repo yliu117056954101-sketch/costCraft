@@ -3,7 +3,7 @@
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
 - **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
 - **遵循规范**：[PES 协同模式](PES协同模式/README_PES协同模式.md)（`PES协同模式/` 为 junction → `D:\_workspace\_liuyang\.experts\PES`）
-- **当前状态**：2026-12-29 **M5b 已完成**（v0.6.0，账号同步接入 DeepSeek 余额型记录 + 桌面端余额卡片/「余额」KPI + CLI 余额型展示：ChatGPT / Google / WorkBuddy / DeepSeek 四家）
+- **当前状态**：2026-12-29 **M6 已完成**（v0.7.0，自动同步：桌面端启动/每 24h 到期自动触发 + 失败冷却 + `sync --if-due/--auto` + 顶栏「上次同步」）
 
 ## 一、目标与当前范围
 
@@ -20,6 +20,7 @@
 | 账号同步（CLI `sync`） | ✅ M3 / M5a / M5b | 弹出 WebView2 窗口依次读取 ChatGPT 账单页 → Google 订阅页 → WorkBuddy「套餐与积分」页 → DeepSeek「用量信息」页（v0.6.0 新增，余额型），解析套餐/到期(续订)日/价格/周期/自动续费/余额/累计消费，按来源键（`chatgpt` / `google` / `workbuddy` / `deepseek`）合并写入本地 `subscriptions.json`；失败/超时保留旧数据不动 |
 | 余额型记录（DeepSeek） | ✅ M5b | `kind = "balance"`：只记余额与累计消费（无到期日/周期/价格），不参与到期四态统计与续费；桌面端专属「余额」卡片与第 6 张「余额」KPI，CLI `list`/`show` 特殊展示、`check` 不含、`renew` 拒绝（退出码 2） |
 | 桌面端「同步账号」按钮 | ✅ M3 | 顶栏按钮，后台子进程运行 `costCraft sync`（不阻塞界面）；同步中按钮显示「同步中…」禁用，完成后自动刷新列表并提示 |
+| 自动同步（M6） | ✅ M6 | 桌面端启动先查一次、之后约每 60 秒检查：距上次成功同步满 24h（或从未同步）且不在同步中 → 自动跑一次与手动相同的同步子进程（toast「已自动同步：共 N 条（…）」/「自动同步失败：…」）；失败后 30 分钟冷却；`COSTCRAFT_GUI_PREVIEW` 存在时禁用；CLI `sync --if-due`/`--auto` 未到期直接跳过（rc=0，不建 WebView）；顶栏副标题行显示「上次同步 YYYY-MM-DD HH:MM」 |
 
 ## 二、借鉴的 GitHub 同类型项目（只读借鉴思路，未复制代码）
 
@@ -38,7 +39,7 @@
 
 **桌面端**：双击 `deliverables\costCraft.exe`（或桌面快捷方式 `costCraft.lnk`）打开窗口（默认 960×688，最小 820×560）：
 
-- **顶栏**：应用图标 + 粗体 `costCraft` + 「本地存储 · 数据不上传」小徽标；右侧 `刷新`（幽灵按钮）、`同步账号`（次要按钮，同步中显示「同步中…」并禁用）、`＋ 新增订阅`（主色主按钮）。
+- **顶栏**：应用图标 + 粗体 `costCraft`；副标题行 = 「本地存储 · 数据不上传」小徽标 + 弱化小字「上次同步 YYYY-MM-DD HH:MM」（从未同步则 `上次同步 —`，M6）；右侧 `刷新`（幽灵按钮）、`同步账号`（次要按钮，同步中显示「同步中…」并禁用）、`＋ 新增订阅`（主色主按钮）。
 - **KPI 统计卡（可点击筛选）**：6 张——全部记录 / 已过期 / 今天到期 / 临期 ≤7 天 / 正常 / 余额（v0.6.0 新增，青绿色，数值 = 余额型记录条数），色点 + 小标签 + 大号粗体数字；点卡片直接切换下方筛选（选中项主色描边 + 浅底），与分段控件联动。前 5 张的订阅四态计数不含余额型。
 - **工具行**：左侧分段筛选（全部 / 已过期 / 今天到期 / 临期 / 正常 / 余额，选中白底 + 主色粗体字）；中间搜索框按名称 / 服务商 / 套餐 / 备注即时过滤（带 × 清除）；右侧「N 条」+「今天 YYYY-MM-DD」。
 - **记录卡片（订阅型）**：左侧状态色头像块（服务商首字母/首字）+ 名称（粗体）+ 状态徽章；第二行 meta 改灰底 chips（服务商 / 套餐 / 周期 / 价格+币种 / 自动续费·不自动续费）；备注单独一行；右侧「到期日」标签 + 彩色日期 + 倒计时胶囊（还有 N 天 / 已过 N 天 / 今天到期）+「续费（浅主色底）/ 编辑（描边）/ 删除（描边，悬停变红）」按钮组；卡片悬停时主色描边微亮。
@@ -46,6 +47,7 @@
 - **弹窗**：遮罩（墨色半透明）+ 圆角 16 白卡 + 阴影；新增/编辑订阅为「标签在上、输入在下」两列网格（名称* 服务商 / 套餐 价格+币种 / 计费周期 起始日 / 到期日* 自动续费开关 / 备注整行），余额型编辑为「编辑余额记录」简化表单（名称* 服务商 / 备注）；右上 × 关闭，校验错误为浅红底小条，底部右对齐 `取消` / `保存`；删除确认为同风格卡片 + 红色实底「确认删除」。`Esc` 或点遮罩可关闭弹窗。
 - **Toast**：右下角浮动胶囊（绿点成功 / 红点失败 + 文案），不占布局不顶动内容，约 4 秒自动消失；同步进度/结果同样走 Toast。
 - **空状态**：无记录时居中圆形「＋」插画 + 引导 + 主按钮「＋ 新增第一条订阅」；筛选/搜索无结果时显示「没有匹配的记录」+「清除筛选」。
+- **自动同步（M6，v0.7.0）**：桌面端启动后先查一次（`last_sync_ts == 0` 或距今 ≥ 24h 视为到期）；保持打开时约每 60 秒检查一次（`request_repaint_after` 定时唤醒，不忙等、不阻塞事件循环），开着过 24h 也会自动刷一次。触发时走与手动「同步账号」完全相同的子进程 `costCraft sync` 流程（WebView 窗口照常出现；登录失效就停在登录页等用户登录）；toast 用自动语义「已自动同步：共 N 条（…）」/「自动同步失败：…」。已有同步在跑时不重复触发；**自动同步失败后本次运行内至少 30 分钟不再自动重试**（手动点「同步账号」不受冷却限制，成功后清除冷却）。`COSTCRAFT_GUI_PREVIEW` 环境变量存在（截图/演示模式）时不自动触发。同步成功后顶栏「上次同步」与列表自动刷新。
 - 窗口从别的应用切回时自动重读本地数据；桌面端与 CLI 共用同一份 `subscriptions.json`。界面预览见 `assets/preview_main.png`（合成测试数据截图）。
 
 **同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，**依次打开四家页面**——ChatGPT 账单页（`https://chatgpt.com/settings/billing`）→ Google 订阅页（`https://myaccount.google.com/subscriptions`）→ WorkBuddy 个人中心「套餐与积分」页（`https://www.workbuddy.cn/profile/plans-usage`，v0.5.0 新增）→ DeepSeek 开放平台「用量信息」页（`https://platform.deepseek.com/usage`，v0.6.0 新增，余额型），每页文本稳定且解析成功才进入下一页，读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
@@ -57,6 +59,7 @@
   - **DeepSeek（余额型，v0.6.0）**：记录 `kind = "balance"`、`name = DeepSeek 余额`、`service = DeepSeek`、`plan = ""`、`price = None`、`cycle = None`、`expire = ""`、`auto_renew = false`；**余额**取「充值余额」之后第一条金额（如 `¥1,234.56` / `$56.78`）→ `balance = "1234.56"`，紧随的 `CNY` / `USD` 等大写币种 → `currency`；**累计消费**取「累计消费金额」之后第一条金额 → `total_spent`（可选，解析不到为 None 不报错）；「近 30 天 消费金额」统计块不当作余额、「赠送余额」等额外项忽略；页面必须出现「充值余额」否则按未登录/改版处理（→ 停在登录页等待或超时）。金额只存字符串（去符号与千分位逗号、保留原小数位），不参与计算。
 - 写入规则：按来源键（`chatgpt` / `google` / `workbuddy` / `deepseek`）匹配已有记录——没有则新建；已有则更新套餐/到期日/自动续费等，**保留备注、起始日与历史记录**，到期日变化时追加一条 `sync` 历史；重复同步不产生重复记录（幂等）。**余额型（DeepSeek）**：新建时 `history` 记一条 `{action:"add", to:"", note:"账号同步"}`；已有则就地更新 `balance / currency / total_spent / name / service / updated_at`，**不追加 history**（余额每次都在变，不刷历史）、不碰 `expire`；余额与累计消费都没变算「未变」（不动 `updated_at`）。
 - 单页等待上限 240 秒；未登录/登录失效时窗口标题与命令行会提示「请在窗口中登录」；超时、关窗或解析失败一律**保留旧数据不动**，返回码 1。
+- **同步时间戳（M6）**：四家全部解析成功且写库成功时，`Db` 的 `last_sync_ts`（UNIX 秒）与 `last_sync_at`（本地 `YYYY-MM-DD HH:MM`）更新为真实系统时间（不读 `COSTCRAFT_TODAY`）；任何失败/超时/解析失败都不改这两个字段。
 
 **命令行**：带子命令运行同一个 exe（如 `costCraft.exe list`、`costCraft.exe add ...`）。
 
@@ -77,10 +80,21 @@ costCraft renew <id> [--to <YYYY-MM-DD>] [--note <备注>]
 costCraft show <id>           查看单条记录（含续费历史）
 costCraft remove <id>         删除记录
 costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-costCraft sync                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
+costCraft sync [--if-due] [--auto]
+                              同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
                               WorkBuddy 套餐与积分页、DeepSeek 用量页（余额型）
                               （已登录会自动读取并关闭；首次需在窗口里登录一次）
+                              --if-due / --auto：距上次成功同步不足 24 小时则直接打印
+                              「未到同步时间（上次 …），跳过」并返回 0（不弹窗、不建 WebView）
 ```
+
+**自动同步 / 计划任务（M6，v0.7.0）**：
+- 桌面端自带自动同步（见上文「桌面端」）：启动查一次 + 开着时约每 60 秒检查，到期（从未同步或距上次成功 ≥ 24h）自动跑；失败冷却 30 分钟；无需额外配置。
+- 不想常开桌面端时，可用 Windows 任务计划程序 / 开机脚本定时调用 CLI：`costCraft.exe sync --auto`（别名 `--if-due`）——距上次成功同步不足 24 小时直接打印「未到同步时间（上次 …），跳过」返回 0，到期才真正弹窗同步。示例（每天 09:00，登录用户会话内运行）：
+  ```bat
+  schtasks /Create /TN "costCraft 自动同步" /SC DAILY /ST 09:00 /TR "\"F:\_workspace\liuyang\costCraft\deliverables\costCraft.exe\" sync --auto"
+  ```
+  （本工具不自动创建计划任务，仅提供用法；计划任务需在用户已登录的桌面会话里跑，WebView2 才能显示窗口。）
 
 **余额型记录（DeepSeek）在 CLI 里的表现（v0.6.0）**：
 - `list`：到期日列显示 `—`、剩余列显示 `¥<余额> CNY`、状态列显示 `余额`（终端里为亮青色）、周期 `-`、价格列显示 `累计 ¥<累计> CNY`（无则 `-`）、自动续费 `-`；排序稳定排在订阅型之后。`print_summary` 末尾追加「· 余额型 N」，到期四态（已过期 / 今天到期 / 临期 / 正常）计数**不含**余额型。
@@ -88,6 +102,7 @@ costCraft sync                同步账号：打开窗口依次读取 ChatGPT �
 - `renew <id>`：余额型报错「#id 余额型记录无需续费，可重新同步或编辑」，退出码 2。
 - `show <id>`：打印 `类型: 余额型`、`余额`、`累计消费`（有则）、`最后同步`（= updated_at）、`同步来源` 与历史。
 - `add` 仍只建订阅型；`export` 原样带出 `kind / balance / total_spent` 新字段。
+- `show <id>` 末尾另打印数据库级「上次同步: YYYY-MM-DD HH:MM」（从未同步为 `—`，M6 v0.7.0）。
 
 示例：
 
@@ -103,7 +118,7 @@ costCraft sync
   - 读（`load_db`）：在候选目录里找存在的 `subscriptions.json`，取 mtime 最新的一份（同 mtime 取靠前候选）；都不存在 → 空库；
   - 写（`save_db`）：按候选顺序尝试（建目录 → 写临时文件 → rename 原子替换），第一个成功的落盘并在 `sync` 输出里打印**实际写入路径**；全失败才报错。
   - 内含个人价格/订阅信息，**不入 git**（`deliverables/costCraft-data/` 与 `backup/*.exe` 均已 gitignore）。
-- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|confirm|toast|toast_err|formerr` 启动即打开对应弹窗/Toast/表单错误态，`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
+- **调试**：`COSTCRAFT_TODAY=YYYY-MM-DD` 覆盖「今天」（复现/测试用）；`NO_COLOR=1` 关闭终端颜色；`COSTCRAFT_SYNC_TIMEOUT=<秒>` 调整同步单页等待上限（默认 240，最小 5，测试用）；`--web-probe [url]` 为 M3 探针（打开指定页面并把页面文字落到 `<数据目录>\web\web-probe.json`，调试解析用）；GUI 截图核对开关：`COSTCRAFT_GUI_PREVIEW=add|edit|editbal|confirm|toast|toast_err|formerr` 启动即打开对应弹窗/Toast/表单错误态（**存在该环境变量即禁用自动同步**，截图/演示用），`COSTCRAFT_GUI_QUERY=<文本>` 预填搜索框（仅开发核对用，不写数据）。
 - **样例**：`data/subscriptions.example.json`（虚构数据，入库作 fixture）：3 条（ChatGPT Plus 月付自动续、Gemini Advanced 月付已取消续费、Claude Pro 年付）。
 
 ## 四、数据模型（`subscriptions.json` v1）
@@ -111,6 +126,8 @@ costCraft sync
 ```json
 {
   "version": 1,
+  "last_sync_ts": 1798527600,
+  "last_sync_at": "2026-12-29 15:00",
   "subscriptions": [
     {
       "id": "1", "name": "ChatGPT Plus", "service": "OpenAI", "source": "chatgpt",
@@ -137,6 +154,7 @@ costCraft sync
 - `expire` 为「到期日 / 下次扣费日」（本地日历日 `YYYY-MM-DD`）；`days_left = expire - today` 按日历日整数差计算，不受时区/时分秒影响。
 - `anchor_day`：首次由 `expire` 日号确定；按月/季/年推进时保持锚定（1/31 → 2/28 → 3/31）。
 - `price` 存字符串（原样记录，不参与计算）；`cycle` 可为空（仅 `renew` 时需要按月推进）。
+- `last_sync_ts` / `last_sync_at`（M6 新增，均可缺省，老数据默认 `0` / `""`）：上次**成功**同步的 UNIX 秒与本地时间展示串 `YYYY-MM-DD HH:MM`（`0` = 从未同步）；只有 `sync` 四家全部解析成功并写库成功才更新（失败/超时/解析失败不动），用真实系统时间（`COSTCRAFT_TODAY` 不影响）；自动同步到期判定 `last_sync_ts == 0 || now - last_sync_ts >= 86400`。
 - `kind` / `balance` / `total_spent`（M5b 新增，均可缺省，老数据反序列化为 `""` / `null` / `null`）：`kind` 为 `""` 或 `"subscription"` 视作订阅型（有到期日）；`"balance"` 为余额型（DeepSeek 等，无到期日/周期/价格，`balance` 为当前余额字符串、`total_spent` 为累计消费字符串，均为不参与计算的数值串）。
 - `source`（M3 新增，可缺省）：账号同步来源键——`chatgpt` / `google` / `workbuddy`（v0.5.0）/ `deepseek`（v0.6.0）/ 空（手工记录）；老数据无此字段按空处理，可正常反序列化。同步只按 `source` 匹配记录：无则新建（`history` 记 `add`，备注「账号同步」）；有则更新 name/service/plan/price/currency/cycle/expire/anchor_day/auto_renew，**保留 note、start、history**，`expire` 有变化时追加 `{action:"sync", from:旧, to:新, note:"账号同步"}`；数据无变化则不改 `updated_at`、不追加历史。
 
@@ -144,10 +162,10 @@ costCraft sync
 
 - `PES协同模式/`：目录 junction → `D:\_workspace\_liuyang\.experts\PES`
 - `src/`：`main.rs`（入口：无参数 → GUI；带子命令 → CLI 命令与表格输出）、`gui.rs`（egui/eframe 桌面端，含「同步账号」按钮）、`sync.rs`（M3 / M5a / M5b 账号同步：`parse_chatgpt` / `parse_google` / `parse_workbuddy` / `parse_deepseek` 纯函数解析 + WebView2 四页顺序拉取 + 按 `source` 合并入库（含余额型）+ 单测）、`webprobe.rs`（`--web-probe` 调试探针，与 `sync.rs` 共用 WebView2 用户数据目录与 `--no-sandbox`）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
-- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`assets/preview_main.png`（v0.6.0 主界面预览，含余额型卡片与第 6 张「余额」KPI，合成数据截图）；`build.rs` 嵌入 PE 图标与版本资源（v0.6.0 / LIUYANG / costCraft）
+- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`assets/preview_main.png`（v0.7.0 主界面预览，含「上次同步」与余额型卡片，合成数据截图）；`build.rs` 嵌入 PE 图标与版本资源（v0.7.0 / LIUYANG / costCraft）
 - `memory/`：项目台账 `MEMORY.md`；`backup/`：`版本备份台账.md`；`scripts/`：`build.ps1` + `README_scripts.md`
 - `data/`：`subscriptions.example.json`（样例）；真实数据不入库；`data/private/`（gitignored）放实测用数据目录与 WebView2 登录态（`web-probe/web`）
-- `deliverables/`：`costCraft.exe`（release，v0.6.0，GUI 子系统）；`deliverables/costCraft-data/`（exe 旁回退数据/登录态目录，gitignored）；`backup/costCraft-v0.3.0.exe`（旧版快照，不入库）
+- `deliverables/`：`costCraft.exe`（release，v0.7.0，GUI 子系统）；`deliverables/costCraft-data/`（exe 旁回退数据/登录态目录，gitignored）；`backup/costCraft-v0.3.0.exe`（旧版快照，不入库）
 - `reference/`：只读参考资料
 
 ## 五·补、M4 界面设计规范（设计 token 与截图验收）
@@ -171,7 +189,7 @@ costCraft sync
 | Toast | `Area` 浮层（`Order::Foreground`、`interactable(false)`）右下角锚点，约 4 秒自动消失（`Instant` + `ctx.request_repaint_after`） |
 | 弹窗 | `egui::Modal`（自带半透明墨色遮罩 + 拦截背景点击 + 点遮罩/Esc 关闭），自定义圆角 16 白卡 Frame + 阴影 |
 
-**截图验收办法（不占鼠标、不抢前台）**：用 `COSTCRAFT_DATA_DIR=<合成数据目录>` + `COSTCRAFT_TODAY` 启动 GUI（可叠加上述 `COSTCRAFT_GUI_PREVIEW`/`COSTCRAFT_GUI_QUERY`），用 Win32 `PrintWindow(hwnd, hdc, 2 /*PW_RENDERFULLCONTENT*/)` 截取窗口位图（glow/OpenGL 窗口对 `WM_PRINT` 无效，必须 `PrintWindow`），按窗口 PID 找窗口并 `PostMessage(WM_CLOSE)` 关闭；截图与测试数据放 `data/private/gui-m4/`、`data/private/gui-m5b/`（gitignored），仅主界面预览压缩后放 `assets/preview_main.png` 入库。
+**截图验收办法（不占鼠标、不抢前台）**：用 `COSTCRAFT_DATA_DIR=<合成数据目录>` + `COSTCRAFT_TODAY` 启动 GUI（可叠加上述 `COSTCRAFT_GUI_PREVIEW`/`COSTCRAFT_GUI_QUERY`），用 Win32 `PrintWindow(hwnd, hdc, 2 /*PW_RENDERFULLCONTENT*/)` 截取窗口位图（glow/OpenGL 窗口对 `WM_PRINT` 无效，必须 `PrintWindow`），按窗口 PID 找窗口并 `PostMessage(WM_CLOSE)` 关闭；截图与测试数据放 `data/private/gui-m4/`、`data/private/gui-m5b/`、`data/private/gui-m6/`（gitignored），仅主界面预览压缩后放 `assets/preview_main.png` 入库。
 
 ## 六、边界、已知限制与风险
 
@@ -189,8 +207,9 @@ costCraft sync
    - **ChatGPT 周期为推断值**：用最近一笔「已支付」日期与到期日比对（+1 月=月付、+3 月=季付、+12 月=年付），不匹配时记为未设周期。
    - **本机 WebView2 需 `--no-sandbox`**：本机 WebView2 渲染进程沙箱起不来会白屏，`webprobe.rs` / `sync.rs` 在 Windows 下已固定追加该参数。
 5. **桌面端窗口形态（v0.3.1）**：release 为 GUI 子系统，双击只出桌面端主窗口（无黑色控制台）；副作用是从 cmd/PowerShell 直接跑 CLI 时命令可能立即返回提示符（GUI 子系统不阻塞 shell），需要等待或接管道时请用 `start /wait costCraft.exe ...`、`costCraft.exe ... | more` 或重定向到文件。debug 版不受影响。
-6. **界面（M4 / M5b）已知限制**：仅用 egui/eframe 自绘，不引第三方 UI 组件库；遮罩为纯半透明（无背景模糊）；粗体依赖系统 `msyhbd.ttc`（缺失时退回常规字重，层级仍靠字号/颜色区分）；卡片列表超出一屏时滚动查看；窗口最小尺寸 820×560 下已验证 6 张 KPI 卡 / 6 段筛选 + 搜索 + 计数与今日同行 / 卡片不换行不重叠；界面字体全部为系统微软雅黑，不含 emoji/生僻符号（图标均为 painter 自绘，避免豆腐块）；不支持键盘快捷键（除弹窗 Esc 关闭）。
-7. **后续**：花费计算（月均/年化/已花费累计/多币种折算）、提醒通知等（按需）。
+6. **自动同步（M6）已知限制**：只在桌面端**运行期间**自动检查（启动时 + 开着时约每 60 秒）；关掉桌面端不会后台常驻（需要定时可用任务计划程序调 `sync --auto`，且须在已登录桌面会话里跑才能显示 WebView 窗口）；自动同步失败后本次运行内 30 分钟冷却（手动「同步账号」不受限）；`COSTCRAFT_GUI_PREVIEW` 存在时禁用自动同步；`last_sync_*` 只在四家全部成功并写库后更新，失败不会“提前记成已同步”；手动编辑/续费/删除记录不会改 `last_sync_*`。
+7. **界面（M4 / M5b）已知限制**：仅用 egui/eframe 自绘，不引第三方 UI 组件库；遮罩为纯半透明（无背景模糊）；粗体依赖系统 `msyhbd.ttc`（缺失时退回常规字重，层级仍靠字号/颜色区分）；卡片列表超出一屏时滚动查看；窗口最小尺寸 820×560 下已验证 6 张 KPI 卡 / 6 段筛选 + 搜索 + 计数与今日同行 / 卡片不换行不重叠；界面字体全部为系统微软雅黑，不含 emoji/生僻符号（图标均为 painter 自绘，避免豆腐块）；不支持键盘快捷键（除弹窗 Esc 关闭）。
+8. **后续**：花费计算（月均/年化/已花费累计/多币种折算）、提醒通知等（按需）。
 
 ## 七、里程碑
 
@@ -203,5 +222,6 @@ costCraft sync
 - [x] M4 桌面端界面改版（2026-12-29，v0.4.0）：参考 Dribbble / Awwwards / Behance 视觉与交互水准重做 `src/gui.rs`（功能全保留）——墨蓝 #3B63E8 + 琥珀设计 token、冷调浅灰蓝画布 #F3F5F9 + 纯白卡片 + 发丝边 #E5E8F0 + 轻阴影；微软雅黑常规 `msyh.ttc` + 粗体 `msyhbd.ttc` 注册为独立 Family `cjk_bold`（粗体标题 24 / KPI 数字 28 / 卡片名 16 / 正文 13 / 辅助 12）；顶栏图标 + 品牌 + 小徽标 + 三按钮；5 张可点 KPI 卡（选中主色描边浅底）；分段筛选 + 即时搜索 + 计数 + 今日；chips 记录卡片 + 状态色头像块 + 倒计时胶囊 + 续费/编辑/删除按钮组；`egui::Modal` 表单（标签在上两列网格、开关、错误浅红条）与删除确认；右下角 4 秒自动消失 Toast；空状态/无匹配引导；默认 960×688 最小 820×560。`cargo test` 16 项全过、debug/release 零告警；合成数据（5 条覆盖 4 状态）截图核对主界面/新增/编辑/表单错误/删除确认/空状态/无匹配/Toast（成功+失败）/最小宽度，全部无缺字、无重叠；release exe 7,350,272 B（sha256 `9e4ba2a5…`，FileVersion 0.4.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 与 `sync`（未变 2）回归通过
 - [x] M5a 账号同步接入 WorkBuddy（2026-12-29，v0.5.0）：`src/sync.rs` 新增 `WORKBUDDY_URL = https://www.workbuddy.cn/profile/plans-usage` 与纯函数 `parse_workbuddy`（页标「套餐与积分」校验、套餐名取 `Buddy One …` 行、`连续包月/包季/包年/月付/季付/年付` → 周期、`关闭自动续费`→开启 / `开启自动续费`·`已关闭自动续费`→关闭、`到期时间 YYYY/MM/DD` → `YYYY-MM-DD`、价格留空不猜）；主流程扩为三页顺序 ChatGPT → Google → WorkBuddy（每页文本稳定且解析成功才推进，WorkBuddy 未登录停登录页等待/登录后回跳，失败超时保留旧数据）；`src/webprobe.rs` 探针增强（采集页面 links、拦截 `window.open`/`target=_blank` 改本窗口跳转，便于探 WorkBuddy 个人中心新开链接）一并提交；`main.rs` help 同步文案更新；`Cargo.toml` 0.5.0。`cargo test` 22 项全过（新增 6 项：WorkBuddy 月付正常页、年付+自动续费关闭变体、非法/登录页报错、斜杠日期解析、workbuddy 新建+更新保留备注/起始日+幂等、三平台各一条）；端到端（`COSTCRAFT_DATA_DIR=…\data\private\web-probe`，同一已登录 ChatGPT/Google/WorkBuddy profile）：首次 `sync` 解析三家——ChatGPT Plus（到期 2027-01-25、不自动续费、PHP 982.14、月付）、Google AI Pro (5 TB)（续订 2027-01-05、自动续费）、WorkBuddy Buddy One VIP（到期 2027-01-15、自动续费、月付、价格未知）→「共 3 条（新增 1，更新 0，未变 2）」；再跑「未变 3」（幂等）；release `sync` 同样「未变 3」；已重新播种 `%LOCALAPPDATA%\costCraft\web` 与 `deliverables\costCraft-data\web`（各 1293 文件 / 103,609,245 B，含 WorkBuddy 登录态）；release exe 7,360,000 B（sha256 `8e544d13…`，FileVersion 0.5.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 输出 v0.5.0
 - [x] M5b 账号同步接入 DeepSeek（余额型）+ 余额展示（2026-12-29，v0.6.0）：`src/model.rs` 的 `Subscription` 增 `kind` / `balance` / `total_spent`（均 `#[serde(default)]`，老数据兼容）与 `is_balance()`；`src/sync.rs` 新增 `DEEPSEEK_URL = https://platform.deepseek.com/usage`、`parse_deepseek`（「充值余额」+ 金额/币种、「累计消费金额」可选；忽略赠送余额与近 30 天消费统计块；`kind="balance"`、`name="DeepSeek 余额"`、`service="DeepSeek"`、`expire=""`、`price=None`、`cycle=None`）与 `find_currency_amount`；主流程扩为四页顺序 ChatGPT → Google → WorkBuddy → DeepSeek（未登录跳 `/sign_in` 时窗口内登录后自动回 `/usage`，失败/超时保留旧数据不动）；`apply_parsed` 余额型新建/就地更新（不追加 history，幂等未变）；`src/main.rs`：`list` 余额型特殊行（到期日 `—`、剩余 `¥余额 CNY`、状态 `余额`、价格列 `累计 ¥…`）、`print_summary` 加「余额型 N」且四态不含余额型、`check` 不含余额型、`renew` 余额型报错退出码 2、`show` 打印 `类型: 余额型 / 余额 / 累计消费 / 最后同步 / 同步来源`、`help` 四家文案；`src/gui.rs`：第 6 张青绿色「余额」KPI + 分段「余额」+ `Filter::Balance`、余额型专属卡片（¥头像块 / 余额徽章 / `充值余额 · 最后同步` chips / 大号青绿 `¥余额 CNY` + `累计消费`、无到期日无倒计时无续费、只留编辑/删除）、余额型简化编辑弹窗（只改名称/服务商/备注）、`全部` 列表余额型置底；`assets/preview_main.png` 更新为 v0.6.0 预览。`cargo test` 29 项全过（新增 7 项：model 老数据无新字段反序列化；DeepSeek 余额页含千分位、USD 变体无累计消费、非法/登录页报错、余额型新建+二次幂等+余额变化就地更新不增 history、四源混合、老 kind 空串订阅仍判未变）；debug/release 零告警；e2e（`COSTCRAFT_DATA_DIR=…\data\private\web-probe`，已登录四家 profile）：首次 `sync` 解析四家「共 4 条（新增 1，更新 0，未变 3）」（DeepSeek 余额型新建 #4），再跑「未变 4」（幂等）；`list` 显示余额行且统计「余额型 1」、`check` 不含余额型、`renew 4` 退出码 2、`show 4` 字段正确；GUI 合成数据（`data/private/gui-m5b`：4 订阅 + 1 条余额型，金额为编造值）截图核对主界面 960×688、820×560 最小宽、高窗口全列表与余额型编辑弹窗；已重新播种 `%LOCALAPPDATA%\costCraft\web` 与 `deliverables\costCraft-data\web`（各 1446 文件 / 120,342,779 B，含四家登录态）；release exe 7,397,376 B（sha256 `798fe371…`，FileVersion 0.6.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），release `sync`「未变 4」、`help | head -3` 输出 v0.6.0
-- [ ] M6（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
-- [ ] M7（待定）提醒通知 / 托盘等（按需）
+- [x] M6 自动同步（2026-12-29，v0.7.0）：`src/model.rs`：`Db` 增 `last_sync_ts: i64` / `last_sync_at: String`（`#[serde(default)]`，老数据默认 0 / 空）；`now_unix()`、`now_local_stamp()`（真实系统时间：Windows `GetLocalTime` 取本地 `YYYY-MM-DD HH:MM`，非 Windows 回退 UTC；**不读 `COSTCRAFT_TODAY`**）、`sync_due(last_ts, now_ts)`（`last_ts==0 || now-last_ts>=86400`）、`mark_synced(db, ts, at)` 纯函数；`src/sync.rs`：`finalize` 在四家全部解析成功并写库前 `mark_synced`（失败/超时/解析失败不更新）；`run_cli_sync(if_due)` 支持 `--if-due/--auto`（未到期打印「未到同步时间（上次 …），跳过」返回 0，不建窗口/WebView）与 `due_skip_line` 纯函数；`src/main.rs`：`cmd_sync` 解析 `--if-due|--auto` 别名、`help` 更新（`sync [--if-due] [--auto]`）、`show` 末尾打印数据库级「上次同步」；`src/gui.rs`：`maybe_auto_sync`（启动先查一次 + `request_repaint_after` 约每 60 秒检查，`sync_rx.is_some()` 跳过；失败冷却 30 分钟；`COSTCRAFT_GUI_PREVIEW` 存在即禁用）、`start_sync(ctx, auto)` 自动语义 toast「已自动同步：共 N 条（…）」/「自动同步失败：…」、`poll_sync` 成功后 `load_db` 刷新并清冷却；顶栏副标题行新增弱化小字「上次同步 YYYY-MM-DD HH:MM」（空则 `—`）；`assets/preview_main.png` 更新（含上次同步）。`cargo test` 33 项全过（新增 4 项：`sync_due` 边界 0/23:59:59/24h/未来时间、`mark_synced` + 老数据默认与序列化往返、真实时钟格式合理性、`--auto` 跳过文案与边界）；debug/release 零告警；e2e：`web-probe` 测试库 last_sync 置 0 → debug `sync --auto` 执行四家「未变 4」并写 `last_sync_ts=1798528796 / last_sync_at=2026-12-29 15:19`，紧接 `sync --auto` 与 `sync --if-due` 均约 0.12s 打印「未到同步时间（上次 2026-12-29 15:19），跳过」rc=0，手动 `sync` 仍执行「未变 4」；release 同样验证（到期执行「未变 4」/未到期跳过/手动「未变 4」）；GUI 自动同步实测（`data/private/gui-m6`：web-probe 副本 last_sync 置 0，release GUI 无预览变量）：0.7s 检测到子进程 `costCraft sync`（PID 子进程），17.9s 后库 `last_sync_ts=1798528952 / 2026-12-29 15:22` 更新，toast「已自动同步：共 4 条（新增 0，更新 0，未变 4）」+ 顶栏「上次同步 2026-12-29 15:22」（`shot_auto_sync.png`）；last_sync 新鲜时重启 GUI 观察 10s 无子进程、库 mtime 与 last_sync 不变（`shot_sync_state.png` 960 宽、`shot_sync_state_min.png` 820×560 最小宽，均无挤压）；`COSTCRAFT_GUI_PREVIEW=none` + last_sync=0 启动观察 8s 不自动同步、库不变；release exe 7,407,616 B（sha256 `4a51ae34…`，FileVersion 0.7.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 输出 v0.7.0
+- [ ] M7（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
+- [ ] M8（待定）提醒通知 / 托盘等（按需）

@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 const WARN_DAYS: i64 = 7;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
+/// M6 自动同步：启动先查一次，之后约每 60 秒检查一次是否到期（`model::sync_due`）。
+const AUTO_SYNC_CHECK_SECS: u64 = 60;
+/// M6 自动同步失败冷却：本次运行内至少 30 分钟不再自动重试（手动「同步账号」不受限）。
+const AUTO_SYNC_RETRY_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const CYCLE_OPTS: [(&str, &str); 5] = [
     ("", "未设置"),
     ("monthly", "月付"),
@@ -798,6 +802,14 @@ pub struct GuiApp {
     last_focused: Option<bool>,
     /// 「同步账号」子进程（`costCraft sync`）结果接收端；Some 表示同步进行中
     sync_rx: Option<Receiver<(bool, String)>>,
+    /// 本次在跑的同步是否由自动同步触发（决定 toast 文案「已自动同步：… / 自动同步失败：…」）
+    sync_auto: bool,
+    /// 上一次自动同步到期检查时间（`None` = 启动后尚未检查，立刻查一次）
+    last_auto_check: Option<Instant>,
+    /// 最近一次自动同步尝试 / 失败的时间（失败冷却 30 分钟用）
+    last_auto_attempt: Option<Instant>,
+    /// 最近一次同步是否失败（失败后进入冷却；成功或手动成功后清除）
+    auto_failed: bool,
     icon_tex: TextureHandle,
 }
 
@@ -812,6 +824,10 @@ impl GuiApp {
             toast: None,
             last_focused: None,
             sync_rx: None,
+            sync_auto: false,
+            last_auto_check: None,
+            last_auto_attempt: None,
+            auto_failed: false,
             icon_tex,
         };
         match model::load_db() {
@@ -1023,13 +1039,18 @@ impl GuiApp {
 
     /// 在后台线程以子进程方式运行 `costCraft sync`（WebView2 窗口由子进程自己开），
     /// 不阻塞桌面端事件循环；结果经 mpsc 回传，主线程刷新列表并 toast。
-    fn start_sync(&mut self, ctx: &egui::Context) {
+    /// `auto = true` 表示由自动同步（启动/每 24h 到期）触发：toast 用自动语义，失败后进入 30 分钟冷却。
+    fn start_sync(&mut self, ctx: &egui::Context, auto: bool) {
         if self.sync_rx.is_some() {
             return;
         }
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
+                if auto {
+                    self.auto_failed = true;
+                    self.last_auto_attempt = Some(Instant::now());
+                }
                 self.set_toast(format!("无法定位程序路径: {}", e), false);
                 return;
             }
@@ -1082,10 +1103,60 @@ impl GuiApp {
             ctx2.request_repaint();
         });
         self.sync_rx = Some(rx);
-        self.set_toast("正在同步，请在窗口中完成登录（如已登录会自动读取并关闭）", true);
+        self.sync_auto = auto;
+        if auto {
+            self.last_auto_attempt = Some(Instant::now());
+            self.set_toast(
+                "正在自动同步（上次同步已超 24 小时），请在窗口中完成登录（如已登录会自动读取并关闭）",
+                true,
+            );
+        } else {
+            self.set_toast("正在同步，请在窗口中完成登录（如已登录会自动读取并关闭）", true);
+        }
+    }
+
+    /// M6 自动同步：启动后先检查一次（`last_auto_check == None`），之后约每 60 秒检查一次；
+    /// 仅在 `sync_due(last_sync_ts, now)`、不在同步中、且不在失败冷却期时触发（走与手动相同的子进程 sync）。
+    /// 预览模式（`COSTCRAFT_GUI_PREVIEW` 存在，截图/演示用）不自动触发；用 `request_repaint_after` 定时唤醒，不忙等。
+    fn maybe_auto_sync(&mut self, ctx: &egui::Context) {
+        if std::env::var_os("COSTCRAFT_GUI_PREVIEW").is_some() {
+            return;
+        }
+        let interval = Duration::from_secs(AUTO_SYNC_CHECK_SECS);
+        let elapsed = self.last_auto_check.map(|t| t.elapsed()).unwrap_or(interval);
+        ctx.request_repaint_after(
+            interval
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(200)),
+        );
+        if elapsed < interval {
+            return;
+        }
+        self.last_auto_check = Some(Instant::now());
+        if self.sync_rx.is_some() {
+            return; // 已有同步在跑（手动或自动），跳过
+        }
+        if self.auto_failed {
+            if let Some(t) = self.last_auto_attempt {
+                if t.elapsed() < AUTO_SYNC_RETRY_COOLDOWN {
+                    return; // 失败冷却中：本次运行内至少 30 分钟不再自动重试
+                }
+            }
+        }
+        // 以磁盘上的 last_sync_ts 为准（CLI / 子进程同步成功后磁盘会更新）
+        let last_ts = match model::load_db() {
+            Ok(db) => db.last_sync_ts,
+            Err(_) => return,
+        };
+        if !model::sync_due(last_ts, model::now_unix()) {
+            return;
+        }
+        self.start_sync(ctx, true);
     }
 
     /// 非阻塞收取同步子进程结果；结束后刷新列表并 toast。
+    /// 成功 → 清除失败冷却；失败（手动或自动）→ 进入 30 分钟自动重试冷却。
+    /// 自动触发时 toast 用自动语义：成功「已自动同步：共 N 条（…）」/ 失败「自动同步失败：…」。
     fn poll_sync(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.sync_rx else {
             return;
@@ -1093,16 +1164,36 @@ impl GuiApp {
         match rx.try_recv() {
             Ok((ok, msg)) => {
                 self.sync_rx = None;
+                let was_auto = self.sync_auto;
+                self.sync_auto = false;
+                let (mut ok, mut msg) = (ok, msg);
                 if ok {
                     match model::load_db() {
                         Ok(db) => self.db = db,
                         Err(e) => {
-                            self.set_toast(e, false);
-                            return;
+                            ok = false;
+                            msg = format!("同步失败：{}", e);
                         }
                     }
                 }
-                self.set_toast(msg, ok);
+                if ok {
+                    self.auto_failed = false;
+                    self.last_auto_attempt = None;
+                } else {
+                    self.auto_failed = true;
+                    self.last_auto_attempt = Some(Instant::now());
+                }
+                if was_auto {
+                    if ok {
+                        let body = msg.strip_prefix("同步完成：").unwrap_or(msg.as_str()).to_string();
+                        self.set_toast(format!("已自动同步：{}", body), true);
+                    } else {
+                        let body = msg.strip_prefix("同步失败：").unwrap_or(msg.as_str()).to_string();
+                        self.set_toast(format!("自动同步失败：{}", body), false);
+                    }
+                } else {
+                    self.set_toast(msg, ok);
+                }
             }
             Err(TryRecvError::Empty) => {
                 // 同步中：定时重绘，等待子进程结束
@@ -1110,7 +1201,14 @@ impl GuiApp {
             }
             Err(TryRecvError::Disconnected) => {
                 self.sync_rx = None;
-                self.set_toast("同步进程异常结束", false);
+                self.auto_failed = true;
+                self.last_auto_attempt = Some(Instant::now());
+                if self.sync_auto {
+                    self.sync_auto = false;
+                    self.set_toast("自动同步失败：同步进程异常结束", false);
+                } else {
+                    self.set_toast("同步进程异常结束", false);
+                }
             }
         }
     }
@@ -1121,6 +1219,12 @@ impl GuiApp {
 
     /// 顶栏：应用图标 + 品牌名 + 小徽标；右侧 刷新（幽灵）/ 同步账号（次要）/ ＋ 新增订阅（主按钮）。
     fn top_bar(&mut self, ui: &mut Ui, p: &Palette, ctx: &egui::Context) {
+        // 副标题行：本地存储小徽标 + 「上次同步 YYYY-MM-DD HH:MM」（空则 —，M6）
+        let last_sync = if self.db.last_sync_at.trim().is_empty() {
+            "—".to_string()
+        } else {
+            self.db.last_sync_at.trim().to_string()
+        };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 54.0),
             egui::Layout::left_to_right(Align::Center),
@@ -1131,18 +1235,22 @@ impl GuiApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(btxt("costCraft", 24.0, p.ink));
-                    egui::Frame::new()
-                        .fill(p.chip_bg)
-                        .corner_radius(6)
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (r, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
-                                ui.painter().circle_filled(r.center(), 3.0, p.green);
-                                ui.label(rtxt("本地存储 · 数据不上传", 11.0, p.sub));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        egui::Frame::new()
+                            .fill(p.chip_bg)
+                            .corner_radius(6)
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), Sense::hover());
+                                    ui.painter().circle_filled(r.center(), 3.0, p.green);
+                                    ui.label(rtxt("本地存储 · 数据不上传", 11.0, p.sub));
+                                });
                             });
-                        });
+                        ui.label(rtxt(format!("上次同步 {}", last_sync), 11.0, p.muted));
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, "＋ 新增订阅", BtnKind::Primary, true) {
@@ -1152,7 +1260,7 @@ impl GuiApp {
                     let syncing = self.sync_rx.is_some();
                     let sync_label = if syncing { "同步中…" } else { "同步账号" };
                     if button(ui, sync_label, BtnKind::Secondary, !syncing) {
-                        self.start_sync(ctx);
+                        self.start_sync(ctx, false);
                     }
                     ui.add_space(4.0);
                     if button(ui, "刷新", BtnKind::Ghost, true) {
@@ -1812,6 +1920,8 @@ impl eframe::App for GuiApp {
         apply_style(&ctx);
         // 收取后台同步子进程的结果（不阻塞事件循环）
         self.poll_sync(&ctx);
+        // M6 自动同步：启动后先查一次、之后约每 60 秒查一次是否到期（失败冷却 30 分钟；预览模式禁用）
+        self.maybe_auto_sync(&ctx);
         // Toast 约 4 秒自动消失（定时重绘，不阻塞）
         if let Some(t) = &self.toast {
             let now = Instant::now();

@@ -1231,6 +1231,11 @@ fn finalize(parsed: Vec<ParsedSub>) -> i32 {
     };
     let today = model::today();
     let outcomes = apply_parsed(&mut db, &parsed, &today);
+    // M6：只有四家全部解析成功、走到这里（即将写库）才更新「上次同步」时间戳；
+    // 用真实时钟（now_unix / now_local_stamp，不读 COSTCRAFT_TODAY）。若 save_db 失败则磁盘不落新值，旧数据不动。
+    let now_ts = model::now_unix();
+    let now_at = model::now_local_stamp();
+    model::mark_synced(&mut db, now_ts, &now_at);
     let path = match model::save_db(&db) {
         Ok(p) => p,
         Err(e) => {
@@ -1267,7 +1272,36 @@ fn finalize(parsed: Vec<ParsedSub>) -> i32 {
 /// CLI `costCraft sync` 入口：打开 WebView2 窗口顺序读取四家平台页面，解析后合并写库。
 /// 说明：tao 的 `EventLoop::run` 不会返回（退出时直接 `std::process::exit`），
 /// 因此合并写库与退出码在事件循环内完成，通过 `ControlFlow::ExitWithCode` 传出。
-pub fn run_cli_sync() -> i32 {
+/// `sync --if-due` / `sync --auto` 的跳过判断（纯函数，便于单测）：
+/// 距上次成功同步不足 24 小时 → 返回要打印的跳过提示；到期（或从未同步）→ None。
+fn due_skip_line(last_ts: i64, last_at: &str, now_ts: i64) -> Option<String> {
+    if model::sync_due(last_ts, now_ts) {
+        return None;
+    }
+    let at = if last_at.trim().is_empty() {
+        "—"
+    } else {
+        last_at.trim()
+    };
+    Some(format!("未到同步时间（上次 {}），跳过", at))
+}
+
+/// CLI `costCraft sync [--if-due|--auto]`：`if_due=true` 时先查 `last_sync_ts`，
+/// 距上次成功同步不足 24 小时直接打印「未到同步时间（上次 …），跳过」返回 0（不建窗口、不建 WebView）。
+pub fn run_cli_sync(if_due: bool) -> i32 {
+    if if_due {
+        let (last_ts, last_at) = match model::load_db() {
+            Ok(db) => (db.last_sync_ts, db.last_sync_at),
+            Err(e) => {
+                eprintln!("[sync] {}（本地数据未改动）", e);
+                return 1;
+            }
+        };
+        if let Some(line) = due_skip_line(last_ts, &last_at, model::now_unix()) {
+            println!("{}", line);
+            return 0;
+        }
+    }
     let event_loop = EventLoop::new();
     let window = match WindowBuilder::new()
         .with_title("costCraft · 账号同步（正在打开 ChatGPT 账单页…）")
@@ -2286,5 +2320,25 @@ Google AI Plus
         assert_eq!(out2[0].action, MergeAction::Unchanged);
         assert_eq!(db.subscriptions[0].kind, "subscription");
         assert_eq!(db.subscriptions[0].updated_at, "2026-12-29");
+    }
+
+    #[test]
+    fn auto_sync_due_gate_messages() {
+        let now = 1_800_000_000i64;
+        // 从未同步（last_sync_ts == 0）→ 到期，不跳过
+        assert!(due_skip_line(0, "", now).is_none());
+        assert!(due_skip_line(0, "2026-12-29 14:44", now).is_none());
+        // 差 1 秒满 24h → 跳过，并带上次同步时间
+        let msg = due_skip_line(now - 86_399, "2026-12-29 14:44", now).unwrap();
+        assert_eq!(msg, "未到同步时间（上次 2026-12-29 14:44），跳过");
+        // 恰好 24h → 到期，不跳过
+        assert!(due_skip_line(now - 86_400, "2026-12-29 14:44", now).is_none());
+        // 超过 24h → 到期
+        assert!(due_skip_line(now - 200_000, "2026-12-28 14:44", now).is_none());
+        // 上次时间串缺失时用 — 占位
+        let msg2 = due_skip_line(now - 60, "", now).unwrap();
+        assert_eq!(msg2, "未到同步时间（上次 —），跳过");
+        // last_ts 在未来（时钟回拨）→ 不到期、跳过
+        assert!(due_skip_line(now + 3600, "2026-12-30 00:00", now).is_some());
     }
 }

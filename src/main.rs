@@ -125,7 +125,7 @@ fn main() {
         "remove" | "rm" => cmd_remove(&args[1..]),
         "show" => cmd_show(&args[1..]),
         "export" => cmd_export(&args[1..]),
-        "sync" => sync::run_cli_sync(),
+        "sync" => cmd_sync(&args[1..]),
         "help" | "-h" | "--help" => {
             print_help();
             0
@@ -154,9 +154,12 @@ fn print_help() {
   costCraft show <id>           查看单条记录（含续费历史）
   costCraft remove <id>         删除记录
   costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-  costCraft sync                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
+  costCraft sync [--if-due] [--auto]
+                                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页、
                                 WorkBuddy 套餐与积分页、DeepSeek 用量页（余额型）
                                 （已登录会自动读取并关闭；首次需在窗口里登录一次）
+                                --if-due / --auto：距上次成功同步不足 24 小时则直接打印
+                                「未到同步时间（上次 …），跳过」并返回 0（供任务计划程序/开机脚本调用）
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
 调试: COSTCRAFT_TODAY=YYYY-MM-DD 可覆盖「今天」（测试用）"#,
@@ -635,6 +638,21 @@ fn cmd_list(args: &[String], only_due: bool) -> i32 {
     0
 }
 
+/// `costCraft sync [--if-due|--auto]`：手动 sync 强制跑；带 `--if-due`/`--auto` 时距上次成功同步不足 24h 直接跳过（返回 0）。
+fn cmd_sync(args: &[String]) -> i32 {
+    let mut if_due = false;
+    for a in args {
+        match a.as_str() {
+            "--if-due" | "--auto" => if_due = true,
+            other => {
+                eprintln!("未知参数: {}（用法: costCraft sync [--if-due|--auto]）", other);
+                return 2;
+            }
+        }
+    }
+    sync::run_cli_sync(if_due)
+}
+
 fn cmd_renew(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("用法: costCraft renew <id> [--to <YYYY-MM-DD>] [--note <备注>]");
@@ -793,6 +811,7 @@ fn cmd_show(args: &[String]) -> i32 {
         }
         println!("创建/更新: {} / {}", s.created_at, s.updated_at);
         print_history(&s.history);
+        print_last_sync(&db);
         return 0;
     }
     if !s.plan.is_empty() {
@@ -822,7 +841,18 @@ fn cmd_show(args: &[String]) -> i32 {
     }
     println!("创建/更新: {} / {}", s.created_at, s.updated_at);
     print_history(&s.history);
+    print_last_sync(&db);
     0
+}
+
+/// 数据库级「上次成功同步」时间（M6）：空则显示 `—`。
+fn print_last_sync(db: &Db) {
+    let at = if db.last_sync_at.trim().is_empty() {
+        "—"
+    } else {
+        db.last_sync_at.trim()
+    };
+    println!("上次同步: {}", at);
 }
 
 fn print_history(history: &[RenewRecord]) {

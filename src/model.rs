@@ -116,6 +116,12 @@ pub struct Db {
     pub version: u32,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    /// 上次**成功**同步（四家全部解析成功并写库）的 UNIX 秒（M6）；0 = 从未同步。老数据缺省为 0。
+    #[serde(default)]
+    pub last_sync_ts: i64,
+    /// 上次成功同步的本地时间展示串 `YYYY-MM-DD HH:MM`（M6）；老数据缺省为空。
+    #[serde(default)]
+    pub last_sync_at: String,
 }
 
 fn default_version() -> u32 {
@@ -127,6 +133,8 @@ impl Default for Db {
         Db {
             version: 1,
             subscriptions: Vec::new(),
+            last_sync_ts: 0,
+            last_sync_at: String::new(),
         }
     }
 }
@@ -262,25 +270,22 @@ pub fn today() -> String {
             return t.trim().to_string();
         }
     }
-    // 本地日期：用系统本地时间（Windows 上 std::time 无本地时区 API；经 UTC 偏移获取）
+    // 本地日期：用系统本地时间（Windows 上 std::time 无本地时区 API；经 GetLocalTime 获取）
     #[cfg(windows)]
     {
-        if let Some(d) = local_today_windows() {
-            return d;
+        if let Some((y, m, d, _, _)) = local_now_windows() {
+            return super::date::fmt(y, m, d);
         }
     }
     // 回退：UTC 日期（明确记录在案，不作为首选）
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let secs = now_unix();
     let (y, m, d) = super::date::from_days(secs.div_euclid(86400));
     super::date::fmt(y, m, d)
 }
 
+/// Windows 本地时间：(年, 月, 日, 时, 分)。GetLocalTime → SYSTEMTIME。
 #[cfg(windows)]
-fn local_today_windows() -> Option<String> {
-    // GetLocalTime → SYSTEMTIME { year, month, day_of_week, day, hour, minute, second, ms }
+fn local_now_windows() -> Option<(i32, u32, u32, u32, u32)> {
     #[repr(C)]
     struct SystemTime {
         year: u16,
@@ -307,11 +312,53 @@ fn local_today_windows() -> Option<String> {
         milliseconds: 0,
     };
     unsafe { GetLocalTime(&mut st) };
-    if st.year >= 1970 && (1..=12).contains(&st.month) && (1..=31).contains(&st.day) {
-        Some(format!("{:04}-{:02}-{:02}", st.year, st.month, st.day))
+    if st.year >= 1970
+        && (1..=12).contains(&st.month)
+        && (1..=31).contains(&st.day)
+        && st.hour < 24
+        && st.minute < 60
+    {
+        Some((st.year as i32, st.month as u32, st.day as u32, st.hour as u32, st.minute as u32))
     } else {
         None
     }
+}
+
+/// 真实当前时间（UNIX 秒）。**不读 `COSTCRAFT_TODAY`**（M6：同步时间戳必须用真实时钟）。
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 真实当前本地时间展示串 `YYYY-MM-DD HH:MM`（Windows 用 GetLocalTime；非 Windows / 失败回退 UTC）。
+/// **不读 `COSTCRAFT_TODAY`**（M6：只用于 `last_sync_at` 展示与写库）。
+pub fn now_local_stamp() -> String {
+    #[cfg(windows)]
+    {
+        if let Some((y, m, d, hh, mm)) = local_now_windows() {
+            return format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hh, mm);
+        }
+    }
+    // 回退：UTC
+    let secs = now_unix();
+    let (y, m, d) = super::date::from_days(secs.div_euclid(86400));
+    let rem = secs.rem_euclid(86400);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rem / 3600, (rem % 3600) / 60)
+}
+
+/// 自动同步是否到期（M6）：从未成功同步（`last_ts == 0`）→ 到期；
+/// 否则距上次成功同步满 24 小时（86400 秒）→ 到期。`last_ts` 在未来（时钟回拨）→ 不到期。
+pub fn sync_due(last_ts: i64, now_ts: i64) -> bool {
+    last_ts == 0 || now_ts.saturating_sub(last_ts) >= 86400
+}
+
+/// 标记一次成功同步（M6）：只在 sync 四家全部解析成功且写库成功后调用；失败/超时/解析失败不得调用。
+/// 拆成纯函数便于单测（时间由调用方传入真实值）。
+pub fn mark_synced(db: &mut Db, now_ts: i64, now_at: &str) {
+    db.last_sync_ts = now_ts;
+    db.last_sync_at = now_at.to_string();
 }
 
 /// 从候选目录里读库：找已存在的 `subscriptions.json`，**取 mtime 最新**的一份（同 mtime 取靠前候选）；
@@ -504,6 +551,8 @@ mod tests {
         let db = Db {
             version: 1,
             subscriptions: vec![sample_sub("ChatGPT Plus", "chatgpt")],
+            last_sync_ts: 0,
+            last_sync_at: String::new(),
         };
         let got = save_db_to(&db, &[c1.clone(), c2.clone()]).unwrap();
         assert_eq!(got, c2.join("subscriptions.json"));
@@ -535,10 +584,14 @@ mod tests {
         let db1 = Db {
             version: 1,
             subscriptions: vec![sample_sub("c1 的记录", "")],
+            last_sync_ts: 0,
+            last_sync_at: String::new(),
         };
         let db2 = Db {
             version: 1,
             subscriptions: vec![sample_sub("c2 的记录", "chatgpt")],
+            last_sync_ts: 0,
+            last_sync_at: String::new(),
         };
         std::fs::write(&p1, serde_json::to_string_pretty(&db1).unwrap()).unwrap();
         std::fs::write(&p2, serde_json::to_string_pretty(&db2).unwrap()).unwrap();
@@ -620,5 +673,68 @@ mod tests {
         assert_eq!(b.balance.as_deref(), Some("123.45"));
         assert_eq!(b.total_spent.as_deref(), Some("678.90"));
         assert_eq!(b.currency, "CNY");
+    }
+
+    #[test]
+    fn sync_due_boundaries() {
+        // 从未同步 → 到期
+        assert!(sync_due(0, 0));
+        assert!(sync_due(0, 1_800_000_000));
+        let t = 1_800_000_000i64;
+        // 刚同步完 / 差 1 秒满 24h → 不到期
+        assert!(!sync_due(t, t));
+        assert!(!sync_due(t, t + 3600));
+        assert!(!sync_due(t, t + 86_399)); // 23:59:59
+        // 满 24h → 到期
+        assert!(sync_due(t, t + 86_400));
+        assert!(sync_due(t, t + 200_000));
+        // last_ts 在未来（时钟回拨）→ 不到期
+        assert!(!sync_due(t + 1000, t));
+        assert!(!sync_due(t + 86_400 * 3, t));
+    }
+
+    #[test]
+    fn mark_synced_updates_fields_and_old_db_defaults() {
+        // 老数据没有 last_sync_ts / last_sync_at → 默认 0 / 空，可正常反序列化
+        let mut db: Db = serde_json::from_str(r#"{"version":1,"subscriptions":[]}"#).unwrap();
+        assert_eq!(db.last_sync_ts, 0);
+        assert_eq!(db.last_sync_at, "");
+        assert!(sync_due(db.last_sync_ts, 1_800_000_000));
+
+        // 成功写库才调用 mark_synced：写入 ts 与本地展示串后不到期
+        mark_synced(&mut db, 1_800_000_000, "2026-12-29 14:44");
+        assert_eq!(db.last_sync_ts, 1_800_000_000);
+        assert_eq!(db.last_sync_at, "2026-12-29 14:44");
+        assert!(!sync_due(db.last_sync_ts, 1_800_000_000 + 3600));
+        assert!(sync_due(db.last_sync_ts, 1_800_000_000 + 86_400));
+
+        // 序列化往返保留新字段
+        let text = serde_json::to_string(&db).unwrap();
+        let back: Db = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.last_sync_ts, 1_800_000_000);
+        assert_eq!(back.last_sync_at, "2026-12-29 14:44");
+
+        // 再标记一次（更新到更晚时间）覆盖旧值
+        mark_synced(&mut db, 1_800_003_600, "2026-12-29 15:44");
+        assert_eq!(db.last_sync_ts, 1_800_003_600);
+        assert_eq!(db.last_sync_at, "2026-12-29 15:44");
+    }
+
+    #[test]
+    fn now_unix_and_local_stamp_use_real_clock() {
+        // 真实时钟（不读 COSTCRAFT_TODAY）：UNIX 秒应晚于 2026-01-01，展示串应为 `YYYY-MM-DD HH:MM`
+        let ts = now_unix();
+        assert!(ts > 1_767_225_600, "now_unix suspiciously small: {}", ts);
+        let stamp = now_local_stamp();
+        assert_eq!(stamp.len(), 16, "stamp: {}", stamp);
+        let bytes = stamp.as_bytes();
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        assert!(crate::date::is_valid(&stamp[..10]), "stamp date invalid: {}", stamp);
+        let hh: u32 = stamp[11..13].parse().unwrap();
+        let mm: u32 = stamp[14..16].parse().unwrap();
+        assert!(hh < 24 && mm < 60);
     }
 }
