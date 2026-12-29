@@ -10,8 +10,8 @@
       "currency": "USD",
       "cycle": "monthly",
       "start": "2026-12-05",
-      "expire": "2027-01-05",
-      "anchor_day": 5,
+      "expire": "2027-02-01",
+      "anchor_day": 1,
       "auto_renew": true,
       "note": "示例记录（虚构数据）",
       "created_at": "2026-12-05",
@@ -21,7 +21,7 @@
           "date": "2026-12-05",
           "action": "add",
           "from": "",
-          "to": "2027-01-05",
+          "to": "2027-02-01",
           "note": ""
         }
       ]

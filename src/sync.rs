@@ -212,7 +212,7 @@ fn normalize_amount(s: &str) -> Option<String> {
     }
 }
 
-/// 解析金额单元格（如 `PHP 982.14` / `USD 1,234.56` / `982.14 USD`）→ (币种代码, 金额)。
+/// 解析金额单元格（如 `PHP 500.00` / `USD 1,234.56` / `500.00 USD`）→ (币种代码, 金额)。
 fn parse_money(s: &str) -> Option<(String, String)> {
     let toks: Vec<&str> = s.split_whitespace().collect();
     if toks.len() != 2 {
@@ -490,7 +490,7 @@ pub fn parse_google(text: &str) -> Result<ParsedSub, String> {
 }
 
 /// 在一段文字里找 `YYYY/MM/DD`（也接受 `YYYY-MM-DD`）日期，返回标准化 `YYYY-MM-DD`。
-/// 用于 WorkBuddy 页面「到期时间 2027/01/15 12:25:28」这类带时分秒的行。
+/// 用于 WorkBuddy 页面「到期时间 2027/02/15 10:00:00」这类带时分秒的行。
 fn find_slash_date(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut start = 0usize;

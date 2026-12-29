@@ -1058,7 +1058,7 @@ mod tests {
         assert_eq!(parse_price_cents("20.00"), Some(2000));
         assert_eq!(parse_price_cents("1,234.56"), Some(123_456));
         assert_eq!(parse_price_cents("$1,234.56"), Some(123_456));
-        assert_eq!(parse_price_cents("982.14"), Some(98_214));
+        assert_eq!(parse_price_cents("500.00"), Some(50_000));
         assert_eq!(parse_price_cents("0.005"), Some(1)); // 四舍五入到分
         assert_eq!(parse_price_cents("0.004"), Some(0));
         assert_eq!(parse_price_cents("12"), Some(1200));

@@ -459,7 +459,7 @@ mod tests {
             currency: "USD".into(),
             cycle: Some(Cycle::Monthly),
             start: String::new(),
-            expire: "2027-01-05".into(),
+            expire: "2027-02-01".into(),
             anchor_day: Some(5),
             auto_renew: true,
             note: String::new(),
