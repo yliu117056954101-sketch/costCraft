@@ -389,6 +389,14 @@ impl GuiApp {
         std::thread::spawn(move || {
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("sync");
+            // release 为 GUI 子系统，子进程若不加 CREATE_NO_WINDOW 会再弹一个控制台黑框；
+            // stdout/stderr 仍由 output() 管道捕获，不影响结果回传
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             // 透传当前数据目录/日期覆盖（子进程默认继承环境，这里显式带上以防被清空）
             for key in ["COSTCRAFT_DATA_DIR", "COSTCRAFT_TODAY"] {
                 if let Ok(v) = std::env::var(key) {

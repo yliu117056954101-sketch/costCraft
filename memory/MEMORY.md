@@ -61,3 +61,22 @@
 - **隐私**：页面文本只在内存解析、不落盘不打印（只打印 URL/标题/字符数）；fixture 全部编造；真实个人页面文本（邮箱/姓名/地址/卡尾号）未入任何文档或 git；`data/private/**` gitignored。
 - **产物**：`src/sync.rs`（新增）、`src/webprobe.rs`（新增）、`src/{main,model,gui}.rs`、`Cargo.toml`/`Cargo.lock`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.3.0，gitignored）。
 - **遗留/未实测**：ChatGPT 自动续费页面真实文案未实测（仅合成 fixture）；Google 页不给金额与周期；页面改版需维护解析规则；tao `run` 不返回故写库在事件循环内完成。
+
+
+## 2026-12-29 M3.1 消除双击黑框（v0.3.1）
+
+- **反馈**：老大双击桌面端时，GUI 窗口「costCraft · 订阅到期监测」旁多出一个标题为 `costCraft` 的黑色控制台窗口。
+- **根因**：`src/main.rs` 未声明 Windows 子系统 → release 二进制是 console 子系统，资源管理器双击 GUI 时系统配一个控制台黑窗；桌面端「同步账号」用 `Command::new(current_exe()).arg("sync").output()` 起子进程在 console 子系统下也会再弹控制台。
+- **修复**：
+  - `src/main.rs`：文件头加 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`（仅 release 为 GUI 子系统，debug/单测保持 console）；`main()` 第一行（任何打印之前）调用 `attach_parent_console()`：`#[cfg(all(windows, not(debug_assertions)))]` 手写 FFI（`GetStdHandle(-11)` 为 0/-1 才 `AttachConsole(ATTACH_PARENT_PROCESS)`，成功后 `CreateFileW("CONOUT$")` + `SetStdHandle(-11/-12)`；stdout 已是有效管道/重定向/控制台句柄则直接返回不干预）；debug 下为空函数。
+  - `src/gui.rs` `start_sync`：`Command` 加 `creation_flags(0x0800_0000)`（`CREATE_NO_WINDOW`，`std::os::windows::process::CommandExt`，`#[cfg(windows)]`），stdout/stderr 仍走 `output()` 管道捕获，IPC/toast 逻辑未改。
+  - `Cargo.toml` 0.3.0 → 0.3.1；`.gitignore` 增 `/backup/*.exe`（被占用时移入 backup 的旧快照不入库）。
+- **构建/交付**：`deliverables\costCraft.exe` 正被老大运行中的窗口（PID 49176，路径 deliverables，未杀）占用 → `Move-Item` 旧 exe 至 `backup\costCraft-v0.3.0.exe`，`scripts/build.ps1 -Release` 复制新 exe 到 `deliverables\costCraft.exe`。
+- **验证**：
+  - `cargo test` 13 项全过；`cargo build`（debug）无告警。
+  - PE 头（Python 读 OptionalHeader.Subsystem）：旧 `backup/costCraft-v0.3.0.exe` = 3（console），新 `deliverables/costCraft.exe` = 2（IMAGE_SUBSYSTEM_WINDOWS_GUI）；新 exe 7,316,992 B，sha256 `7e6ca88567c9bdde3edfc1095fc6217d214b5ff73f36b493903fe55bfeec53e7`，FileVersion/ProductVersion 0.3.1.0，`ExtractIconExW` 1 组图标。
+  - 管道/重定向（`COSTCRAFT_DATA_DIR=...\data\private\web-probe`）：`help | head -3` 输出 v0.3.1 帮助、退出码 0；`list --days 7` 管道与 `> 文件` 均正常输出 2 条、退出码 0；`bogus` 走 stderr 退出码 2；PowerShell 直接调用也能拿到输出。
+  - release `sync` 端到端（同 web-probe 已登录配置）：解析 ChatGPT Plus / Google AI Pro (5 TB) 均未变，「同步完成：共 2 条（新增 0，更新 0，未变 2）」，退出码 0。
+  - 黑框验证：用 `CreateProcessW`（不继承句柄、不设 STARTF_USESTDHANDLES，模拟资源管理器双击）+ `COSTCRAFT_DATA_DIR=...web-probe` 启动 release GUI，枚举该进程可见顶层窗口：`class='Window Class' title='costCraft · 订阅到期监测'`（+ winit 内部空标题辅助窗 `Winit Thread Event Target`），启动前后新增的 `ConsoleWindowClass` 窗口为 0；发 `WM_CLOSE` 后退出码 0。说明：本工具会话无交互控制台站（旧 0.3.0 在同会话里由脚本起也不产生可见 ConsoleWindowClass 窗口），故「黑框消失」以 PE Subsystem=2（GUI 子系统，Windows 对 GUI 进程不分配控制台）+ 新 exe 无任何控制台窗口为证据；老大桌面双击实感待其确认。
+- **产物**：`src/main.rs`、`src/gui.rs`、`Cargo.toml`/`Cargo.lock`、`.gitignore`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.3.1，gitignored）、`backup/costCraft-v0.3.0.exe`（gitignored）。
+- **遗留/未验证**：`AttachConsole` 分支在「交互式 cmd 直接运行 release CLI」场景未能在工具会话内实测（会话无真实控制台窗口）；管道/文件重定向与 PowerShell 直调已验证仍能正常输出；老大若从 cmd/PowerShell 直接跑 CLI，因 GUI 子系统不阻塞 shell，提示符会先返回（可 `start /wait` 或接管道/重定向）。

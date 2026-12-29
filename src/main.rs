@@ -2,6 +2,11 @@
 //! 无参数启动 → 桌面端（GUI）；带子命令 → 命令行。
 //! 当前范围：订阅记录的增/删/查 + 续费记录 + 到期检测（剩余天数 / 状态）+ 账号同步（WebView2 读取订阅页）；花费计算暂不做（仅保留价格字段记录）。
 //! 用法：costCraft <add|list|check|renew|remove|show|export|sync|help> ...
+//!
+//! Windows 子系统：release 为 GUI 子系统（双击桌面端不再附带黑色控制台窗口）；
+//! debug/测试保持 console 子系统方便看输出；release 下命令行子命令由 `attach_parent_console()`
+//! 挂接父进程控制台（或沿用已有的管道/重定向句柄），保证 `help` / `list` / `sync` 等仍能打印。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod date;
 mod gui;
@@ -14,7 +19,84 @@ use std::io::IsTerminal;
 
 const DEFAULT_WARN_DAYS: i64 = 7;
 
+/// release（Windows GUI 子系统）下给命令行用法挂接父进程控制台：
+/// - `GetStdHandle(STD_OUTPUT_HANDLE)` 已是有效句柄（bash 管道、cmd/PowerShell 重定向、已有控制台）→ 什么都不做，
+///   绝不破坏管道输出；
+/// - 句柄为 0 / -1（GUI 子系统从控制台直接启动时无标准句柄）→ `AttachConsole(ATTACH_PARENT_PROCESS)`，
+///   成功后把 stdout/stderr 绑定到 `CONOUT$`。
+/// 必须在任何 println/eprintln 之前调用（Rust 标准库首次使用 stdout 时才取句柄）。
+/// debug 构建是 console 子系统，本函数为空操作。
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut core::ffi::c_void) -> i32;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF; // (DWORD)-1
+    const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+    let valid = |h: *mut core::ffi::c_void| !h.is_null() && h != INVALID_HANDLE_VALUE;
+    unsafe {
+        if valid(GetStdHandle(STD_OUTPUT_HANDLE)) {
+            // 已有有效 stdout（管道 / 重定向 / 控制台）→ 保持原样
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let conout: [u16; 8] = [
+            'C' as u16, 'O' as u16, 'N' as u16, 'O' as u16, 'U' as u16, 'T' as u16, '$' as u16, 0,
+        ];
+        let open_conout = || {
+            CreateFileW(
+                conout.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if !valid(GetStdHandle(STD_OUTPUT_HANDLE)) {
+            let h = open_conout();
+            if valid(h) {
+                SetStdHandle(STD_OUTPUT_HANDLE, h);
+            }
+        }
+        if !valid(GetStdHandle(STD_ERROR_HANDLE)) {
+            let h = open_conout();
+            if valid(h) {
+                SetStdHandle(STD_ERROR_HANDLE, h);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
+
 fn main() {
+    // 必须在任何打印之前：release GUI 子系统下命令行用法挂接父控制台
+    attach_parent_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         // 无参数 → 桌面端（双击 exe 即进入图形界面）

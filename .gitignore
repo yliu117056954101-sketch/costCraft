@@ -2,8 +2,9 @@
 /target/
 **/*.rs.bk
 
-# 交付二进制走 backup 台账，不入库
+# 交付二进制走 backup 台账，不入库（含被占用时移入 backup/ 的上一版快照）
 /deliverables/*.exe
+/backup/*.exe
 
 # 个人订阅 / 账单数据：只存本地，不入库（样例文件除外）
 /data/private/

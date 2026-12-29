@@ -3,7 +3,7 @@
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
 - **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
 - **遵循规范**：[PES 协同模式](PES协同模式/README_PES协同模式.md)（`PES协同模式/` 为 junction → `D:\_workspace\_liuyang\.experts\PES`）
-- **当前状态**：2026-12-29 **M3 已完成**（v0.3.0，账号同步 + 桌面端 + CLI）
+- **当前状态**：2026-12-29 **M3.1 已完成**（v0.3.1，账号同步 + 桌面端 + CLI；release 为 Windows GUI 子系统，双击桌面端不再附带黑色控制台窗口）
 
 ## 一、目标与当前范围
 
@@ -46,6 +46,9 @@
 **命令行**：带子命令运行同一个 exe（如 `costCraft.exe list`、`costCraft.exe add ...`）。
 
 构建：`scripts\build.ps1`（debug）或 `scripts\build.ps1 -Release`（release → `deliverables/costCraft.exe`）；等价命令 `RUSTC_STAGE=1 cargo build --release`。
+
+- **Windows 子系统（v0.3.1 修）**：release 构建声明为 GUI 子系统（`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`），资源管理器双击只出现桌面端窗口，**不再同时弹出标题为 `costCraft` 的黑色控制台窗口**；桌面端「同步账号」起子进程时加 `CREATE_NO_WINDOW`，也不会再弹控制台。
+- **命令行仍然可用**：release 下带子命令运行时，程序先挂接父进程控制台（`AttachConsole` + `CONOUT$`）或在已有管道/重定向句柄时直接沿用，`costCraft help / list / sync ...` 的输出与退出码与之前一致；debug 构建保持 console 子系统（方便调试与 `cargo test`）。
 
 ```text
 costCraft add <名称> --expire <YYYY-MM-DD> [选项]
@@ -104,10 +107,10 @@ costCraft sync
 
 - `PES协同模式/`：目录 junction → `D:\_workspace\_liuyang\.experts\PES`
 - `src/`：`main.rs`（入口：无参数 → GUI；带子命令 → CLI 命令与表格输出）、`gui.rs`（egui/eframe 桌面端，含「同步账号」按钮）、`sync.rs`（M3 账号同步：`parse_chatgpt` / `parse_google` 纯函数解析 + WebView2 顺序拉取 + 按 `source` 合并入库 + 单测）、`webprobe.rs`（`--web-probe` 调试探针，与 `sync.rs` 共用 WebView2 用户数据目录与 `--no-sandbox`）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
-- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`build.rs` 嵌入 PE 图标与版本资源（v0.3.0 / LIUYANG / costCraft）
+- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`build.rs` 嵌入 PE 图标与版本资源（v0.3.1 / LIUYANG / costCraft）
 - `memory/`：项目台账 `MEMORY.md`；`backup/`：`版本备份台账.md`；`scripts/`：`build.ps1` + `README_scripts.md`
 - `data/`：`subscriptions.example.json`（样例）；真实数据不入库；`data/private/`（gitignored）放实测用数据目录与 WebView2 登录态（`web-probe/web`）
-- `deliverables/`：`costCraft.exe`（release，v0.3.0）
+- `deliverables/`：`costCraft.exe`（release，v0.3.1，GUI 子系统）；`backup/costCraft-v0.3.0.exe`（上一版快照，不入库）
 - `reference/`：只读参考资料
 
 ## 六、边界、已知限制与风险
@@ -122,7 +125,8 @@ costCraft sync
    - **ChatGPT 自动续费分支未实测**：已实测的是「已取消自动续订」（「将不再续订…直至 YYYY年M月D日」→ 不自动续费）；页面若为自动续费状态，按「下次续订日期 / 续订日期 / 将于 …」等关键词尽力解析并在 `parse_chatgpt` 单测用合成 fixture 覆盖，真实文案可能不同。
    - **ChatGPT 周期为推断值**：用最近一笔「已支付」日期与到期日比对（+1 月=月付、+3 月=季付、+12 月=年付），不匹配时记为未设周期。
    - **本机 WebView2 需 `--no-sandbox`**：本机 WebView2 渲染进程沙箱起不来会白屏，`webprobe.rs` / `sync.rs` 在 Windows 下已固定追加该参数。
-5. **后续**：花费计算（月均/年化/已花费累计/多币种折算）、提醒通知等（按需）。
+5. **桌面端窗口形态（v0.3.1）**：release 为 GUI 子系统，双击只出桌面端主窗口（无黑色控制台）；副作用是从 cmd/PowerShell 直接跑 CLI 时命令可能立即返回提示符（GUI 子系统不阻塞 shell），需要等待或接管道时请用 `start /wait costCraft.exe ...`、`costCraft.exe ... | more` 或重定向到文件。debug 版不受影响。
+6. **后续**：花费计算（月均/年化/已花费累计/多币种折算）、提醒通知等（按需）。
 
 ## 七、里程碑
 
@@ -130,5 +134,6 @@ costCraft sync
 - [x] M1 记录 + 到期检测（2026-12-29，v0.1.0）：Rust CLI（`add/list/check/renew/show/remove/export`）；本地 JSON 原子写；日期算法单元测试 4 项全过；release exe 339,968 B（sha256 `4dbc2072…`）；冒烟测试覆盖添加中文名/过期/临期/续费/改期/删除/导出
 - [x] M2 桌面端（2026-12-29，v0.2.0）：`src/gui.rs` egui/eframe 原生窗口（汇总卡片/筛选/卡片列表/新增编辑弹窗/续费/删除确认/聚焦重载）；同一 exe 无参数进 GUI、带参数走 CLI；应用图标（`scripts/gen_icon.py` + `build.rs` 嵌入）+ 版本资源；桌面快捷方式 `costCraft.lnk`；release exe 6,732,288 B（sha256 `aa11ff9b…`）；截图核对主界面与新增弹窗
 - [x] M3 账号同步（2026-12-29，v0.3.0）：`src/sync.rs`（`parse_chatgpt` / `parse_google` 纯函数解析 + WebView2 单窗口顺序拉取 ChatGPT 账单页 → Google 订阅页 + 按 `source` 合并入库）；CLI `sync` 子命令与桌面端顶栏「同步账号」按钮（子进程，不阻塞界面）；`Subscription` 增加 `source` 字段（老数据兼容）；`cargo test` 13 项全过（新增 9 项解析/合并/兼容单测，全部合成 fixture）；端到端实测（已登录 WebView2 配置）：同步出 ChatGPT Plus（已取消自动续订，可用至 2027-01-25，最近已支付 PHP 982.14，月付）与 Google AI Pro (5 TB)（续订日期 2027-01-05 自动续费）两条，重复同步幂等（2 条不变）、改旧到期日后同步正确更新并追加 `sync` 历史且保留备注/起始日；release exe 7,315,968 B（sha256 `4c5e43a9…`，FileVersion 0.3.0.0，`ExtractIconExW` 1 组图标）；GUI 截图核对顶栏含「同步账号」
+- [x] M3.1 消除双击黑框（2026-12-29，v0.3.1）：`src/main.rs` 加 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` + release 入口 `attach_parent_console()`（`AttachConsole(ATTACH_PARENT_PROCESS)` / `CONOUT$`，已有有效管道/重定向句柄时不干预）；`src/gui.rs` 同步子进程加 `CREATE_NO_WINDOW`；PE `Subsystem` 由 3（console）改为 2（GUI）；`cargo test` 13 项全过；release 管道/重定向输出、`sync` 端到端（未变 2）、双击式启动仅 1 个主窗口无控制台窗口均实测通过；release exe 7,316,992 B（sha256 `7e6ca885…`，FileVersion 0.3.1.0，`ExtractIconExW` 1 组图标）；旧 0.3.0 被占用时移至 `backup/costCraft-v0.3.0.exe`
 - [ ] M4（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
 - [ ] M5（待定）提醒通知 / 托盘等（按需）
