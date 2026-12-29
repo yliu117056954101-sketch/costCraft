@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# 个人订阅 / 账单数据：只存本地，不入库（样例文件除外）
+/data/private/
+/data/subscriptions*.json
+!/data/subscriptions.example.json
+*.local.json
+
+# 临时与日志
+*.log
+.tmp/
+*.tmp
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# PES 规范目录是 junction，不随仓库提交
+PES协同模式/
