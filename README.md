@@ -1,4 +1,5 @@
 # costCraft · 个人 AI 订阅到期监测与记录（Rust）
+> **下载（最新版 v0.9.0）**：[Releases · costCraft.exe](https://github.com/yliu117056954101-sketch/costCraft/releases/latest)（x64 单文件免安装；也可源码 `cargo build --release` 自建）
 
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
 - **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
