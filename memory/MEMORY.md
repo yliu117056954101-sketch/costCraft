@@ -128,3 +128,27 @@
   - release：`deliverables/costCraft.exe` 7,350,272 B，sha256 `9e4ba2a5bbff2ba249c8d9ddb60e76417471a6693a467c8164ac1d528ae33db1`，FileVersion/ProductVersion 0.4.0.0，PE Subsystem 2（GUI），`ExtractIconExW` 1 组；旧 0.3.2 未被占用直接覆盖。release `help | head -3` 输出 v0.4.0（rc 0）；`COSTCRAFT_DATA_DIR=...\web-probe sync`「未变 2」rc 0。
 - **产物**：`src/gui.rs`、`Cargo.toml`/`Cargo.lock`、`assets/preview_main.png`、`README.md`（含「五·补、M4 界面设计规范」）、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.4.0，gitignored）。
 - **遗留/未验证**：hover 态、按钮点击/弹窗保存/续费/删除等交互路径无法在无鼠标自动化里逐一点击，仅通过代码走查 + 现有逻辑未改 + 预览开关渲染核对；`PrintWindow` 截图看不到系统标题栏以外的悬停效果；无背景模糊（egui 不支持）。
+
+## 2026-12-29 M5a 账号同步接入 WorkBuddy（v0.5.0）
+
+- **需求**：老大要给 costCraft 增加 WorkBuddy 与 DeepSeek（先做 WorkBuddy；DeepSeek 待确认类型）→ 本单 M5a：账号同步增加 WorkBuddy。
+- **已探测页面事实（实测，个人姓名/手机/ID/积分数值不入任何仓库文件）**：个人中心「套餐与积分」URL `https://www.workbuddy.cn/profile/plans-usage`（title `WorkBuddy - 个人中心`，登录后直达；未登录跳登录页）。关键文本行：`套餐与积分 / 查看订阅计划、积分余额与使用明细。/ Buddy One VIP / 连续包月 · 到期自动续费 / 关闭自动续费 / 到期时间 2027/01/15 12:25:28 / 套餐管理 / 套餐积分 / 下次刷新时间：… / 基础积分 / 到期时间：… / 可用积分 …`（SPA，文字取自 `body.innerText`）。
+- **实现**：
+  - `src/sync.rs`：
+    - 新增 `pub const WORKBUDDY_URL = "https://www.workbuddy.cn/profile/plans-usage"`。
+    - 新增 `find_slash_date(s)`（在文本中找 `YYYY/MM/DD` 或 `YYYY-MM-DD` 并标准化，处理「到期时间 2027/01/15 12:25:28」）与 `workbuddy_cycle_of(line)`（连续包月/月付→monthly，连续包季/季付→quarterly，连续包年/年付→yearly）。
+    - 新增 `pub fn parse_workbuddy(text) -> Result<ParsedSub, String>`：必含页标「套餐与积分」否则 Err（登录页/改版）；套餐名取含 `Buddy One` 且 ≤40 字的行（`Buddy One VIP` / `Buddy One 标准版`…）为 `plan`，`name = "WorkBuddy " + plan`，`service = "腾讯"`，`source = "workbuddy"`；周期优先看套餐行后 12 行、兜底全文；自动续费：含「已关闭自动续费」或「开启自动续费」→ false，含「关闭自动续费」或「自动续费」→ true，否则 `cycle.is_some()`（连续包月/包年默认 true）——先判否定词防「已关闭自动续费」含「关闭自动续费」子串误判；到期时间优先取套餐行后第一条含「到期时间/到期日期」且有斜杠日期的行，兜底全文；`price=None`、`currency=""`（页面不显示金额，不猜）。
+    - 主流程由两页扩为三页顺序：ChatGPT → Google → WorkBuddy（`Stage` 增 `WorkBuddy`；`Shared` 增 `workbuddy` / `workbuddy_stable_text` / `workbuddy_renav`；Google 解析成功 → `load_url(WORKBUDDY_URL)`；WorkBuddy 仅在 URL 为 `workbuddy.cn/profile/plans-usage` 或 host 为 workbuddy.cn 且文本含「套餐与积分」时尝试解析，连续两次轮询一致才采信；未登录 → 状态提示「请在窗口中登录 WorkBuddy（登录后会自动读取）」继续等到超时；登录后若落在其它 workbuddy 页面回 `WORKBUDDY_URL` 重读一次；超时提示按阶段区分三页；`finalize(parsed: Vec<ParsedSub>)` 统一按 ChatGPT / Google / WorkBuddy 顺序合并；`platform_zh` 增 `"workbuddy" => "WorkBuddy"`；启动日志打印三页 URL）。
+    - 合并逻辑复用 `apply_parsed`（按 `source` 匹配；新建/更新/保留 note/start/history 规则不变；WorkBuddy 的 price/cycle 空值不覆盖已有值）。
+  - `src/gui.rs`：无结构改动（toast/按钮文案本就通用，无「2 条/两个站点」硬编码）。
+  - `src/main.rs`：`print_help` 的 `sync` 说明改为「依次读取 ChatGPT 账单页、Google 订阅页与 WorkBuddy 套餐与积分页」；文件头注释不变。
+  - `src/webprobe.rs`：保留并提交上次探测改动——`COLLECT_JS` 增 `links` 采集（`a[href]` 文本 => href，最多 120 条），并拦截 `window.open` 与 `target=_blank` 点击改本窗口跳转（探针无标签页，否则「个人中心」这类新开链接点了没反应）；doc 注释更新为 ChatGPT / Google / WorkBuddy。
+  - `Cargo.toml`/`Cargo.lock`：0.4.0 → 0.5.0。
+- **登录态播种（操作）**：确认无运行中的 costCraft / msedgewebview2（costCraft）进程后，用 `robocopy /MIR` 把 `data\private\web-probe\web`（101M / 1293 文件，已登录 ChatGPT+Google+WorkBuddy）镜像到 ① `%LOCALAPPDATA%\costCraft\web`（rc=1，1293 文件 / 103,609,245 B）② `deliverables\costCraft-data\web`（rc=3，1293 文件 / 103,609,245 B）；未动 `%APPDATA%\costCraft\subscriptions.json`（mtime 仍 13:43）与 `%APPDATA%\Roaming\costCraft\web`。
+- **验证**：
+  - `cargo test` 22 项全过（原 16 + 新 6：`workbuddy_monthly_parsed`、`workbuddy_yearly_and_auto_renew_off`、`workbuddy_invalid_text_errors`、`slash_date_parsing`、`merge_workbuddy_new_then_update`、`merge_three_platforms_one_record_per_source`）；`cargo build`、`cargo build --release` 零告警。
+  - debug e2e（`COSTCRAFT_DATA_DIR=F://_workspace//liuyang//costCraft//data//private//web-probe`）：首次 `sync` 解析三家——`ChatGPT Plus · 到期 2027-01-25 · 不自动续费 · PHP 982.14 · 月付`、`Google AI Pro (5 TB) · 续订 2027-01-05 · 自动续费 · 价格未知 · 周期未知`、`WorkBuddy Buddy One VIP · 续订 2027-01-15 · 自动续费 · 价格未知 · 月付` → 「同步完成：共 3 条（新增 1，更新 0，未变 2）」，写入 `...\web-probe\subscriptions.json`，rc=0；第二次 → 「新增 0，更新 0，未变 3」rc=0（幂等）。落库 #3：`name=WorkBuddy Buddy One VIP / service=腾讯 / source=workbuddy / plan=Buddy One VIP / price=null / currency="" / cycle=monthly / expire=2027-01-15 / anchor_day=15 / auto_renew=true / history=[add 账号同步]`。`list` 显示 3 条（Google 7 天临期 / WorkBuddy 17 天正常 / ChatGPT 27 天正常）。
+  - release：`deliverables\costCraft.exe` 7,360,000 B，sha256 `8e544d1326c0839b5af49d6cea0146e775319e67018a7934c0d55f1786aa4e71`，FileVersion/ProductVersion 0.5.0.0，PE Subsystem 2（GUI），`ExtractIconExW` 1 组；旧 0.4.0 未被占用直接覆盖（未留 backup）。release `help | head -3` 输出 v0.5.0 rc=0；release `sync`（同数据目录）→「未变 3」rc=0。
+  - 播种 profile 可用性验证（release，fake APPDATA 指向 `data\private` 的临时目录避免写真实 AppData）：把 `LOCALAPPDATA` 留真实 → 候选 1 `C:/Users/yliu1/AppData/Local\costCraft\web` 在本工具沙箱里仍报 `WebView2 error … 0x800700AA 请求的资源在使用中` → 自动换 `deliverables\costCraft-data\web` 成功解析三家「未变 3」rc=0（证明 exe 旁播种 profile 含 WorkBuddy 登录态、回退链有效）；再把第一候选堵成同名文件 → 同样回退 exe 旁「未变 3」rc=0。两份播种文件数/字节与源一致（1293 / 103,609,245）。
+- **产物**：`src/sync.rs`、`src/webprobe.rs`、`src/main.rs`、`Cargo.toml`/`Cargo.lock`、`README.md`、`memory/MEMORY.md`、`backup/版本备份台账.md`、`deliverables/costCraft.exe`（v0.5.0，gitignored）。
+- **遗留/观察**：WorkBuddy 页无金额（`price/currency` 留空、已有值不覆盖）；工具沙箱访问真实 `%LOCALAPPDATA%` 的 WebView2 仍报 0x800700AA（沙箱限制，非代码问题），老大真实 GUI 会先试 LocalAppData、失败自动退已播种可用的 `deliverables\costCraft-data\web`；S1 一次 ChatGPT 解析时交易记录晚于套餐文案加载导致该次 price/周期为空（按「不覆盖已有值」保留原值，结果仍为未变，未影响数据）；`--web-probe` 的 `web-probe.json` 仍只落 `<候选>/web-probe.json`（本次未跑探针）。DeepSeek 待老大确认类型后做 M5b。

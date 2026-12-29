@@ -3,7 +3,7 @@
 - **project_id**: `15c057a5`（与专属专家 [`15c057a5-costcraft-expert`](file:///D:/_workspace/_liuyang/.experts/plugins/15c057a5-costcraft-expert) 唯一绑定，与目录位置无关；登记于 `D:\_workspace\_liuyang\.experts\序列号台账.md`）
 - **项目性质**：个人付费订阅（ChatGPT / Gemini / Claude 等）的**到期监测 + 记录**桌面工具，Rust 编写（原生 egui/eframe 桌面端 + CLI 双入口），本地 JSON 存储
 - **遵循规范**：[PES 协同模式](PES协同模式/README_PES协同模式.md)（`PES协同模式/` 为 junction → `D:\_workspace\_liuyang\.experts\PES`）
-- **当前状态**：2026-12-29 **M4 已完成**（v0.4.0，桌面端界面改版：新视觉系统 / 粗体字体层级 / 可点 KPI / 搜索 / 卡片与弹窗重做）
+- **当前状态**：2026-12-29 **M5a 已完成**（v0.5.0，账号同步新增 WorkBuddy：ChatGPT / Google / WorkBuddy 三家）
 
 ## 一、目标与当前范围
 
@@ -17,7 +17,7 @@
 | 备份导出 | ✅ M1 | `export <文件>` 导出 JSON；数据文件原子写（临时文件替换） |
 | 花费计算 | ⏳ 暂缓 | 后续按需做：月均/年化、已花费累计、多币种折算 |
 | 桌面端（GUI） | ✅ M2 | 原生 egui/eframe 窗口（不依赖 WebView）：汇总卡片、状态筛选、订阅卡片列表、新增/编辑弹窗、续费、删除确认；窗口图标/标题栏/任务栏同源
-| 账号同步（CLI `sync`） | ✅ M3 | 弹出 WebView2 窗口依次读取 ChatGPT 账单页与 Google 订阅页，解析套餐/到期(续订)日/价格/周期/自动续费，按来源键合并写入本地 `subscriptions.json`；失败/超时保留旧数据不动
+| 账号同步（CLI `sync`） | ✅ M3 / M5a | 弹出 WebView2 窗口依次读取 ChatGPT 账单页 → Google 订阅页 → WorkBuddy「套餐与积分」页（v0.5.0 新增），解析套餐/到期(续订)日/价格/周期/自动续费，按来源键（`chatgpt` / `google` / `workbuddy`）合并写入本地 `subscriptions.json`；失败/超时保留旧数据不动 |
 | 桌面端「同步账号」按钮 | ✅ M3 | 顶栏按钮，后台子进程运行 `costCraft sync`（不阻塞界面）；同步中按钮显示「同步中…」禁用，完成后自动刷新列表并提示 |
 
 ## 二、借鉴的 GitHub 同类型项目（只读借鉴思路，未复制代码）
@@ -46,10 +46,13 @@
 - **空状态**：无记录时居中圆形「＋」插画 + 引导 + 主按钮「＋ 新增第一条订阅」；筛选/搜索无结果时显示「没有匹配的记录」+「清除筛选」。
 - 窗口从别的应用切回时自动重读本地数据；桌面端与 CLI 共用同一份 `subscriptions.json`。界面预览见 `assets/preview_main.png`（合成测试数据截图）。
 
-**同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，依次打开 ChatGPT 账单页（`https://chatgpt.com/settings/billing`）与 Google 订阅页（`https://myaccount.google.com/subscriptions`），读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
-- 首次使用需在弹出窗口里自己登录一次（ChatGPT 与 Google 各一次；密码/验证码不经过程序）；登录态存于 WebView2 用户数据目录（独立于日常浏览器，跨进程复用，无需重复登录）。默认位置 `%LOCALAPPDATA%\costCraft\web`（本地缓存，不放 Roaming——实测 `%APPDATA%\Roaming\costCraft\web` 会报 `0x800700AA 请求的资源在使用中`），第一候选创建失败时自动回退到 `<exe目录>\costCraft-data\web`；设了 `COSTCRAFT_DATA_DIR` 时只有 `<数据目录>\web`。
-- 解析内容：ChatGPT 套餐名（Plus / Pro / Go / Team / Business / Enterprise / Free）、到期或续订日期、是否自动续费、最近一笔已支付金额与币种、计费周期（由已支付日期与到期日推算）；Google 方案行（如 `Google AI Pro (5 TB)`）与续订日期。
-- 写入规则：按来源键（`chatgpt` / `google`）匹配已有记录——没有则新建；已有则更新套餐/到期日/自动续费等，**保留备注、起始日与历史记录**，到期日变化时追加一条 `sync` 历史；重复同步不产生重复记录。
+**同步账号**：点桌面端顶栏「同步账号」（等价于命令行 `costCraft sync`）：程序弹出一个 WebView2 窗口，**依次打开三家页面**——ChatGPT 账单页（`https://chatgpt.com/settings/billing`）→ Google 订阅页（`https://myaccount.google.com/subscriptions`）→ WorkBuddy 个人中心「套餐与积分」页（`https://www.workbuddy.cn/profile/plans-usage`，v0.5.0 新增），每页文本稳定且解析成功才进入下一页，读取页面文字自动解析并写回 `subscriptions.json`，完成后窗口自动关闭。
+- 首次使用需在弹出窗口里自己登录一次（ChatGPT / Google / WorkBuddy 各自一次；密码/验证码不经过程序）；登录态存于 WebView2 用户数据目录（独立于日常浏览器，跨进程复用，无需重复登录）。默认位置 `%LOCALAPPDATA%\costCraft\web`（本地缓存，不放 Roaming——实测 `%APPDATA%\Roaming\costCraft\web` 会报 `0x800700AA 请求的资源在使用中`），第一候选创建失败时自动回退到 `<exe目录>\costCraft-data\web`；设了 `COSTCRAFT_DATA_DIR` 时只有 `<数据目录>\web`。
+- 解析内容：
+  - **ChatGPT**：套餐名（Plus / Pro / Go / Team / Business / Enterprise / Free）、到期或续订日期、是否自动续费、最近一笔已支付金额与币种、计费周期（由已支付日期与到期日推算）。
+  - **Google**：方案行（如 `Google AI Pro (5 TB)`）与续订日期；该页不显示金额与周期（已有值不覆盖）。
+  - **WorkBuddy**：套餐名取「Buddy One」行（如 `Buddy One VIP` / `Buddy One 标准版`）→ 记录名 `WorkBuddy <套餐>`、服务商 `腾讯`、套餐 = 该行；周期由「连续包月 / 连续包季 / 连续包年 / 月付 / 季付 / 年付」推 monthly / quarterly / yearly；自动续费按页面按钮文案判断（出现「关闭自动续费」= 当前开启 → true；出现「开启自动续费」或「已关闭自动续费」→ false；无关键字时「连续包月 / 包年」默认 true）；到期日取套餐块后第一条「到期时间 YYYY/MM/DD HH:MM:SS」→ `YYYY-MM-DD`。**该页不显示金额与币种：`price` 留空、`currency` 为空，不猜**（已有值不覆盖）。页面未登录会停在登录页（标题/命令行提示「请登录 WorkBuddy」），登录后自动回跳继续读；若登录后落在其它 WorkBuddy 页面，会回到「套餐与积分」再读一次。
+- 写入规则：按来源键（`chatgpt` / `google` / `workbuddy`）匹配已有记录——没有则新建；已有则更新套餐/到期日/自动续费等，**保留备注、起始日与历史记录**，到期日变化时追加一条 `sync` 历史；重复同步不产生重复记录。
 - 单页等待上限 240 秒；未登录/登录失效时窗口标题与命令行会提示「请在窗口中登录」；超时、关窗或解析失败一律**保留旧数据不动**，返回码 1。
 
 **命令行**：带子命令运行同一个 exe（如 `costCraft.exe list`、`costCraft.exe add ...`）。
@@ -71,8 +74,8 @@ costCraft renew <id> [--to <YYYY-MM-DD>] [--note <备注>]
 costCraft show <id>           查看单条记录（含续费历史）
 costCraft remove <id>         删除记录
 costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-costCraft sync                同步账号：打开窗口读取 ChatGPT 账单页与 Google 订阅页
-                              （已登录会自动读取并关闭；首次需在窗口中登录一次）
+costCraft sync                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页与
+                              WorkBuddy 套餐与积分页（已登录会自动读取并关闭；首次需在窗口里登录一次）
 ```
 
 示例：
@@ -113,16 +116,16 @@ costCraft sync
 - `expire` 为「到期日 / 下次扣费日」（本地日历日 `YYYY-MM-DD`）；`days_left = expire - today` 按日历日整数差计算，不受时区/时分秒影响。
 - `anchor_day`：首次由 `expire` 日号确定；按月/季/年推进时保持锚定（1/31 → 2/28 → 3/31）。
 - `price` 存字符串（原样记录，不参与计算）；`cycle` 可为空（仅 `renew` 时需要按月推进）。
-- `source`（M3 新增，可缺省）：账号同步来源键——`chatgpt` / `google` / 空（手工记录）；老数据无此字段按空处理，可正常反序列化。同步只按 `source` 匹配记录：无则新建（`history` 记 `add`，备注「账号同步」）；有则更新 name/service/plan/price/currency/cycle/expire/anchor_day/auto_renew，**保留 note、start、history**，`expire` 有变化时追加 `{action:"sync", from:旧, to:新, note:"账号同步"}`；数据无变化则不改 `updated_at`、不追加历史。
+- `source`（M3 新增，可缺省）：账号同步来源键——`chatgpt` / `google` / `workbuddy`（v0.5.0）/ 空（手工记录）；老数据无此字段按空处理，可正常反序列化。同步只按 `source` 匹配记录：无则新建（`history` 记 `add`，备注「账号同步」）；有则更新 name/service/plan/price/currency/cycle/expire/anchor_day/auto_renew，**保留 note、start、history**，`expire` 有变化时追加 `{action:"sync", from:旧, to:新, note:"账号同步"}`；数据无变化则不改 `updated_at`、不追加历史。
 
 ## 五、目录结构（PES 标准英文六件套）
 
 - `PES协同模式/`：目录 junction → `D:\_workspace\_liuyang\.experts\PES`
-- `src/`：`main.rs`（入口：无参数 → GUI；带子命令 → CLI 命令与表格输出）、`gui.rs`（egui/eframe 桌面端，含「同步账号」按钮）、`sync.rs`（M3 账号同步：`parse_chatgpt` / `parse_google` 纯函数解析 + WebView2 顺序拉取 + 按 `source` 合并入库 + 单测）、`webprobe.rs`（`--web-probe` 调试探针，与 `sync.rs` 共用 WebView2 用户数据目录与 `--no-sandbox`）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
-- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`assets/preview_main.png`（v0.4.0 主界面预览，合成数据截图）；`build.rs` 嵌入 PE 图标与版本资源（v0.4.0 / LIUYANG / costCraft）
+- `src/`：`main.rs`（入口：无参数 → GUI；带子命令 → CLI 命令与表格输出）、`gui.rs`（egui/eframe 桌面端，含「同步账号」按钮）、`sync.rs`（M3 / M5a 账号同步：`parse_chatgpt` / `parse_google` / `parse_workbuddy` 纯函数解析 + WebView2 三页顺序拉取 + 按 `source` 合并入库 + 单测）、`webprobe.rs`（`--web-probe` 调试探针，与 `sync.rs` 共用 WebView2 用户数据目录与 `--no-sandbox`）、`model.rs`（数据模型/存取/本地日期）、`date.rs`（日历日算法：解析/天数差/按月锚定）+ 单元测试
+- `assets/` + `scripts/gen_icon.py`：应用图标（深蓝圆角方底 + 白色日历 + 琥珀勾选徽章；16–256 多尺寸 `icon.ico`、`icon_64.rgba`、`icon_256.png`）；`assets/preview_main.png`（v0.4.0 主界面预览，合成数据截图）；`build.rs` 嵌入 PE 图标与版本资源（v0.5.0 / LIUYANG / costCraft）
 - `memory/`：项目台账 `MEMORY.md`；`backup/`：`版本备份台账.md`；`scripts/`：`build.ps1` + `README_scripts.md`
 - `data/`：`subscriptions.example.json`（样例）；真实数据不入库；`data/private/`（gitignored）放实测用数据目录与 WebView2 登录态（`web-probe/web`）
-- `deliverables/`：`costCraft.exe`（release，v0.3.2，GUI 子系统）；`deliverables/costCraft-data/`（exe 旁回退数据/登录态目录，gitignored）；`backup/costCraft-v0.3.0.exe`（旧版快照，不入库）
+- `deliverables/`：`costCraft.exe`（release，v0.5.0，GUI 子系统）；`deliverables/costCraft-data/`（exe 旁回退数据/登录态目录，gitignored）；`backup/costCraft-v0.3.0.exe`（旧版快照，不入库）
 - `reference/`：只读参考资料
 
 ## 五·补、M4 界面设计规范（设计 token 与截图验收）
@@ -154,10 +157,11 @@ costCraft sync
 2. **计算口径**：花费计算仍暂缓；金额以字符串原样记录，避免浮点误差；日期一律本地日历日。
 3. **不越界**：只做本项目；不代管各平台账号密码、不抓取各平台账单凭证。
 4. **账号同步的已知限制**：
-   - **登录态**：首次需在弹出窗口里登录一次（ChatGPT / Google 各自完成）；登录态存 WebView2 用户数据目录（默认 `%LOCALAPPDATA%\costCraft\web`，失败回退 `<exe目录>\costCraft-data\web`；`COSTCRAFT_DATA_DIR` 设了则为 `<数据目录>\web`），删除该目录即退出登录；登录失效/未登录时需在窗口里重新登录，超时或关窗则本次同步失败、旧数据不动。**不要**把该目录放 `%APPDATA%\Roaming`（WebView2 会报 `0x800700AA 请求的资源在使用中`，v0.3.2 起已不再尝试 Roaming）。
+   - **登录态**：首次需在弹出窗口里登录一次（ChatGPT / Google / WorkBuddy 各自完成）；登录态存 WebView2 用户数据目录（默认 `%LOCALAPPDATA%\costCraft\web`，失败回退 `<exe目录>\costCraft-data\web`；`COSTCRAFT_DATA_DIR` 设了则为 `<数据目录>\web`），删除该目录即退出登录；登录失效/未登录时需在窗口里重新登录，超时或关窗则本次同步失败、旧数据不动。**不要**把该目录放 `%APPDATA%\Roaming`（WebView2 会报 `0x800700AA 请求的资源在使用中`，v0.3.2 起已不再尝试 Roaming）。
    - **WebView2 目录回退**：`sync` / `--web-probe` 按候选顺序尝试创建 WebView，某候选失败打印 `[sync] 候选 <dir> 创建 WebView 失败: <err>，换下一个` 再试下一个，全失败才报错（本地数据不动）；日志「登录态数据目录」为实际选中目录。首次在新位置使用需在窗口里登录一次（或把已有 `web` profile 复制过去播种登录态）。
-   - **页面改版需维护解析**：解析规则写在 `src/sync.rs` 的 `parse_chatgpt` / `parse_google`，平台改版导致解析不到时会超时报错；单测用合成 fixture 覆盖实测文本结构。
+   - **页面改版需维护解析**：解析规则写在 `src/sync.rs` 的 `parse_chatgpt` / `parse_google` / `parse_workbuddy`，平台改版导致解析不到时会超时报错；单测用合成 fixture 覆盖实测文本结构。
    - **Google 订阅页无金额与周期**：`myaccount.google.com/subscriptions` 只显示方案与续订日期，故 Google 记录的 `price`/`currency`/`cycle` 新记录留空、已有记录不覆盖（`one.google.com/subscriptions` 是 404，不能替代）。该页「非活跃」属于「与您的 Google 账号相关联的订阅」小节，不代表当前方案失效（解析时已忽略该小节）。
+   - **WorkBuddy 页无金额**：`www.workbuddy.cn/profile/plans-usage`（个人中心「套餐与积分」）不显示价格/币种，故 WorkBuddy 记录的 `price` 留空、`currency` 为空（已有值不覆盖）；平台积分/明细等其它数字不采集。WorkBuddy 为 SPA，文字取自 `body.innerText`（含「套餐与积分」「Buddy One …」「连续包月 · 到期自动续费」「关闭自动续费」「到期时间 YYYY/MM/DD HH:MM:SS」等行），解析按关键词查找、不依赖固定行号。
    - **ChatGPT 自动续费分支未实测**：已实测的是「已取消自动续订」（「将不再续订…直至 YYYY年M月D日」→ 不自动续费）；页面若为自动续费状态，按「下次续订日期 / 续订日期 / 将于 …」等关键词尽力解析并在 `parse_chatgpt` 单测用合成 fixture 覆盖，真实文案可能不同。
    - **ChatGPT 周期为推断值**：用最近一笔「已支付」日期与到期日比对（+1 月=月付、+3 月=季付、+12 月=年付），不匹配时记为未设周期。
    - **本机 WebView2 需 `--no-sandbox`**：本机 WebView2 渲染进程沙箱起不来会白屏，`webprobe.rs` / `sync.rs` 在 Windows 下已固定追加该参数。
@@ -174,5 +178,7 @@ costCraft sync
 - [x] M3.1 消除双击黑框（2026-12-29，v0.3.1）：`src/main.rs` 加 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` + release 入口 `attach_parent_console()`（`AttachConsole(ATTACH_PARENT_PROCESS)` / `CONOUT$`，已有有效管道/重定向句柄时不干预）；`src/gui.rs` 同步子进程加 `CREATE_NO_WINDOW`；PE `Subsystem` 由 3（console）改为 2（GUI）；`cargo test` 13 项全过；release 管道/重定向输出、`sync` 端到端（未变 2）、双击式启动仅 1 个主窗口无控制台窗口均实测通过；release exe 7,316,992 B（sha256 `7e6ca885…`，FileVersion 0.3.1.0，`ExtractIconExW` 1 组图标）；旧 0.3.0 被占用时移至 `backup/costCraft-v0.3.0.exe`
 - [x] M3.2 WebView2 配置改 LocalAppData + 多级回退（2026-12-29，v0.3.2）：修桌面端「同步账号」报 `创建 WebView 失败 … 0x800700AA 请求的资源在使用中`（根因：WebView2 用户数据目录放 `%APPDATA%\Roaming\costCraft\web` 不可靠）。`model.rs` 新增纯函数候选：WebView profile＝`COSTCRAFT_DATA_DIR` 设了则单候选 `<data_dir>/web`，否则 `[%LOCALAPPDATA%\costCraft\web, <exe目录>\costCraft-data\web]`；数据目录＝`COSTCRAFT_DATA_DIR` 或 `[%APPDATA%\costCraft, %LOCALAPPDATA%\costCraft, <exe目录>\costCraft-data]`，`load_db` 取 mtime 最新的 `subscriptions.json`、`save_db` 按序回退并返回实际写入路径（`sync` 打印实际路径）；`sync.rs`/`webprobe.rs` 按候选顺序建 WebView 并打印失败换下一个；`.gitignore` 增 `/deliverables/costCraft-data/`；已把已登录 profile 播种到 `%LOCALAPPDATA%\costCraft\web`（986 文件 / 76,804,745 B）与 `deliverables/costCraft-data/web`（986 文件 / 75M）。`cargo test` 16 项全过（新增 3 项：候选顺序、save 回退、load 取最新 mtime）；e2e：`COSTCRAFT_DATA_DIR` 单候选 `sync`「未变 2」、默认候选 LocalAppData 路径「未变 2」、第一 web 候选失败自动回退 exe 旁成功、数据目录第一候选不可写时写到第二候选；release exe 7,334,912 B（sha256 `66101e92…`，FileVersion 0.3.2.0，PE Subsystem 2，`ExtractIconExW` 1 组图标）
 - [x] M4 桌面端界面改版（2026-12-29，v0.4.0）：参考 Dribbble / Awwwards / Behance 视觉与交互水准重做 `src/gui.rs`（功能全保留）——墨蓝 #3B63E8 + 琥珀设计 token、冷调浅灰蓝画布 #F3F5F9 + 纯白卡片 + 发丝边 #E5E8F0 + 轻阴影；微软雅黑常规 `msyh.ttc` + 粗体 `msyhbd.ttc` 注册为独立 Family `cjk_bold`（粗体标题 24 / KPI 数字 28 / 卡片名 16 / 正文 13 / 辅助 12）；顶栏图标 + 品牌 + 小徽标 + 三按钮；5 张可点 KPI 卡（选中主色描边浅底）；分段筛选 + 即时搜索 + 计数 + 今日；chips 记录卡片 + 状态色头像块 + 倒计时胶囊 + 续费/编辑/删除按钮组；`egui::Modal` 表单（标签在上两列网格、开关、错误浅红条）与删除确认；右下角 4 秒自动消失 Toast；空状态/无匹配引导；默认 960×688 最小 820×560。`cargo test` 16 项全过、debug/release 零告警；合成数据（5 条覆盖 4 状态）截图核对主界面/新增/编辑/表单错误/删除确认/空状态/无匹配/Toast（成功+失败）/最小宽度，全部无缺字、无重叠；release exe 7,350,272 B（sha256 `9e4ba2a5…`，FileVersion 0.4.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 与 `sync`（未变 2）回归通过
-- [ ] M5（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
-- [ ] M6（待定）提醒通知 / 托盘等（按需）
+- [x] M5a 账号同步接入 WorkBuddy（2026-12-29，v0.5.0）：`src/sync.rs` 新增 `WORKBUDDY_URL = https://www.workbuddy.cn/profile/plans-usage` 与纯函数 `parse_workbuddy`（页标「套餐与积分」校验、套餐名取 `Buddy One …` 行、`连续包月/包季/包年/月付/季付/年付` → 周期、`关闭自动续费`→开启 / `开启自动续费`·`已关闭自动续费`→关闭、`到期时间 YYYY/MM/DD` → `YYYY-MM-DD`、价格留空不猜）；主流程扩为三页顺序 ChatGPT → Google → WorkBuddy（每页文本稳定且解析成功才推进，WorkBuddy 未登录停登录页等待/登录后回跳，失败超时保留旧数据）；`src/webprobe.rs` 探针增强（采集页面 links、拦截 `window.open`/`target=_blank` 改本窗口跳转，便于探 WorkBuddy 个人中心新开链接）一并提交；`main.rs` help 同步文案更新；`Cargo.toml` 0.5.0。`cargo test` 22 项全过（新增 6 项：WorkBuddy 月付正常页、年付+自动续费关闭变体、非法/登录页报错、斜杠日期解析、workbuddy 新建+更新保留备注/起始日+幂等、三平台各一条）；端到端（`COSTCRAFT_DATA_DIR=…\data\private\web-probe`，同一已登录 ChatGPT/Google/WorkBuddy profile）：首次 `sync` 解析三家——ChatGPT Plus（到期 2027-01-25、不自动续费、PHP 982.14、月付）、Google AI Pro (5 TB)（续订 2027-01-05、自动续费）、WorkBuddy Buddy One VIP（到期 2027-01-15、自动续费、月付、价格未知）→「共 3 条（新增 1，更新 0，未变 2）」；再跑「未变 3」（幂等）；release `sync` 同样「未变 3」；已重新播种 `%LOCALAPPDATA%\costCraft\web` 与 `deliverables\costCraft-data\web`（各 1293 文件 / 103,609,245 B，含 WorkBuddy 登录态）；release exe 7,360,000 B（sha256 `8e544d13…`，FileVersion 0.5.0.0，PE Subsystem 2，`ExtractIconExW` 1 组图标），`help | head -3` 输出 v0.5.0
+- [ ] M5b（待定，待老大确认类型）账号同步接入 DeepSeek
+- [ ] M6（待定）花费计算：月均/年化、已花费累计、多币种折算（价格字段已预留）
+- [ ] M7（待定）提醒通知 / 托盘等（按需）

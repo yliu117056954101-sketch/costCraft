@@ -1,19 +1,26 @@
-//! 账号同步（M3）：用 WebView2（wry）依次打开 ChatGPT 账单页与 Google 订阅页，
+//! 账号同步（M3 / M5a）：用 WebView2（wry）依次打开 ChatGPT 账单页、Google 订阅页与 WorkBuddy「套餐与积分」页，
 //! 读取页面文字后用**纯函数**解析出套餐 / 到期(续订)日 / 价格 / 周期 / 自动续费，
 //! 再按 `source` 合并写回本地 `subscriptions.json`（保留用户备注、起始日与历史）。
 //!
 //! 平台口径（2026-12-29 实测页面结构）：
-//! - ChatGPT 账单页 `https://chatgpt.com/settings/billing`
+//! - ChatGPT 账单页 `https://chatgpt.com/settings/billing`（source = "chatgpt"）
 //!   - 套餐：独占一行的 `ChatGPT Plus / Pro / Go / Team / Business / Enterprise / Free`；
 //!   - 已取消：「将不再续订…直至 YYYY年M月D日」→ `auto_renew=false`，日期取「直至」后的中文日期；
 //!   - 自动续费（**未实测分支**，按关键词尽力解析）：「下次续订日期 / 续订日期 / 将于 …」后的中文日期 → `auto_renew=true`；
 //!   - 价格：交易记录里最近一笔「已支付 CUR 金额」行（按 `\t` 分列）；
 //!   - 周期：用「已支付日期 +1/+3/+12 月」与到期日比对推断（monthly / quarterly / yearly）。
-//! - Google 订阅页 `https://myaccount.google.com/subscriptions`（`one.google.com/subscriptions` 是 404，别用）
+//! - Google 订阅页 `https://myaccount.google.com/subscriptions`（`one.google.com/subscriptions` 是 404，别用；source = "google"）
 //!   - 方案行：含 `Google AI` 的行（如 `Google AI Pro (5 TB)`）；
 //!   - 续订：「续订日期：YYYY年M月D日」→ `auto_renew=true`；
 //!   - 该页不显示金额与周期：`price=None`、`currency` 空、`cycle=None`（合并时不覆盖已有值）；
 //!   - 「与您的 Google 账号相关联的订阅」小节里的「非活跃」不是当前方案状态，解析时先截掉该小节。
+//! - WorkBuddy 个人中心「套餐与积分」页 `https://www.workbuddy.cn/profile/plans-usage`（source = "workbuddy"，M5a 新增）
+//!   - 必须含页标「套餐与积分」，否则按未登录 / 页面改版报错（登录页需等用户在窗口里登录）；
+//!   - 套餐名：含 `Buddy One` 的行（如 `Buddy One VIP` / `Buddy One 标准版`），`name = "WorkBuddy " + plan`，`service = "腾讯"`；
+//!   - 周期：「连续包月 / 连续包季 / 连续包年 / 月付 / 季付 / 年付」→ monthly / quarterly / yearly；
+//!   - 自动续费：出现「关闭自动续费」→ 当前开启 = true；出现「开启自动续费 / 已关闭自动续费」→ false；无关键字时「连续包月 / 包年」默认 true；
+//!   - 到期：「到期时间 YYYY/MM/DD HH:MM:SS」→ `YYYY-MM-DD`（优先取套餐块后的第一条）；
+//!   - 该页不显示金额：`price=None`、`currency` 空，不猜。
 //!
 //! 失败（超时 / 关窗 / 解析不到）一律**保留旧数据不动**。
 
@@ -29,6 +36,7 @@ use wry::{WebContext, WebViewBuilder};
 
 pub const CHATGPT_URL: &str = "https://chatgpt.com/settings/billing";
 pub const GOOGLE_URL: &str = "https://myaccount.google.com/subscriptions";
+pub const WORKBUDDY_URL: &str = "https://www.workbuddy.cn/profile/plans-usage";
 /// 单页等待上限（秒）；可用 `COSTCRAFT_SYNC_TIMEOUT` 覆盖（调试/测试用，最小 5 秒）。
 const DEFAULT_TIMEOUT_SECS: u64 = 240;
 
@@ -54,7 +62,7 @@ const SYNC_JS: &str = r#"
 /// 从页面文字解析出的一条订阅（`source` 为匹配已有记录用的平台键）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedSub {
-    /// "chatgpt" / "google"
+    /// "chatgpt" / "google" / "workbuddy"
     pub source: String,
     pub name: String,
     pub service: String,
@@ -462,6 +470,151 @@ pub fn parse_google(text: &str) -> Result<ParsedSub, String> {
     })
 }
 
+/// 在一段文字里找 `YYYY/MM/DD`（也接受 `YYYY-MM-DD`）日期，返回标准化 `YYYY-MM-DD`。
+/// 用于 WorkBuddy 页面「到期时间 2027/01/15 12:25:28」这类带时分秒的行。
+fn find_slash_date(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    while start < b.len() {
+        if !b[start].is_ascii_digit() {
+            start += 1;
+            continue;
+        }
+        // 不从一段数字中间起步（避免把 "20271/01/15" 截成 "0271/01/15" 之类）
+        if start > 0 && b[start - 1].is_ascii_digit() {
+            while start < b.len() && b[start].is_ascii_digit() {
+                start += 1;
+            }
+            continue;
+        }
+        let mut p = start;
+        while p < b.len() && b[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p - start == 4 && p < b.len() && (b[p] == b'/' || b[p] == b'-') {
+            let sep = b[p];
+            let ms = p + 1;
+            let mut q = ms;
+            while q < b.len() && b[q].is_ascii_digit() {
+                q += 1;
+            }
+            if q > ms && q - ms <= 2 && q < b.len() && b[q] == sep {
+                let me = q;
+                let ds = q + 1;
+                let mut r = ds;
+                while r < b.len() && b[r].is_ascii_digit() {
+                    r += 1;
+                }
+                if r > ds && r - ds <= 2 {
+                    if let (Ok(y), Ok(m), Ok(d)) = (
+                        s[start..p].parse::<i32>(),
+                        s[ms..me].parse::<u32>(),
+                        s[ds..r].parse::<u32>(),
+                    ) {
+                        let out = date::fmt(y, m, d);
+                        if date::is_valid(&out) {
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+        }
+        start = p.max(start + 1);
+    }
+    None
+}
+
+/// WorkBuddy 页面一行文字 → 计费周期（连续包月 / 连续包季 / 连续包年 / 月付 / 季付 / 年付）。
+fn workbuddy_cycle_of(line: &str) -> Option<Cycle> {
+    if line.contains("连续包月") || line.contains("月付") {
+        Some(Cycle::Monthly)
+    } else if line.contains("连续包季") || line.contains("季付") {
+        Some(Cycle::Quarterly)
+    } else if line.contains("连续包年") || line.contains("年付") {
+        Some(Cycle::Yearly)
+    } else {
+        None
+    }
+}
+
+/// 解析 WorkBuddy 个人中心「套餐与积分」页文字（`https://www.workbuddy.cn/profile/plans-usage`）。
+/// 该页不显示金额与币种：`price=None`、`currency` 空（不猜）。
+pub fn parse_workbuddy(text: &str) -> Result<ParsedSub, String> {
+    // 页标：未登录（登录页）或页面改版时没有「套餐与积分」，直接报错让调用方继续等登录/超时
+    if !text.contains("套餐与积分") {
+        return Err("WorkBuddy 页面不是「套餐与积分」（可能未登录或页面改版）".to_string());
+    }
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+
+    // 套餐名：含「Buddy One」的行（Buddy One VIP / Buddy One 标准版 / Buddy One 高级版 …）
+    let plan_idx = lines
+        .iter()
+        .position(|l| l.contains("Buddy One") && l.chars().count() <= 40)
+        .ok_or_else(|| "WorkBuddy 页面未识别到套餐名（如 Buddy One VIP）".to_string())?;
+    let plan = lines[plan_idx].to_string();
+
+    // 周期：优先看套餐行之后紧邻的若干行（「连续包月 · 到期自动续费」），兜底全文
+    let mut cycle: Option<Cycle> = None;
+    for l in lines.iter().skip(plan_idx + 1).take(12) {
+        if let Some(c) = workbuddy_cycle_of(l) {
+            cycle = Some(c);
+            break;
+        }
+    }
+    if cycle.is_none() {
+        for l in &lines {
+            if let Some(c) = workbuddy_cycle_of(l) {
+                cycle = Some(c);
+                break;
+            }
+        }
+    }
+
+    // 自动续费：页面出现「关闭自动续费」按钮 → 当前是开启状态（true）；
+    // 出现「开启自动续费」或「已关闭自动续费」→ 当前已关闭（false）；
+    // 都没有时按「连续包月 / 包年」默认开启（有周期即 true）。
+    // 注意先判否定词：「已关闭自动续费」里含「关闭自动续费」子串。
+    let auto_renew = if text.contains("已关闭自动续费") || text.contains("开启自动续费") {
+        false
+    } else if text.contains("关闭自动续费") || text.contains("自动续费") {
+        true
+    } else {
+        cycle.is_some()
+    };
+
+    // 到期时间：优先取套餐块后的第一条「到期时间 YYYY/MM/DD ...」（积分明细里的其它到期时间通常同日，不优先）
+    let mut expire: Option<String> = None;
+    for l in lines.iter().skip(plan_idx + 1) {
+        if (l.contains("到期时间") || l.contains("到期日期")) && find_slash_date(l).is_some() {
+            expire = find_slash_date(l);
+            break;
+        }
+    }
+    if expire.is_none() {
+        for l in &lines {
+            if (l.contains("到期时间") || l.contains("到期日期")) && find_slash_date(l).is_some() {
+                expire = find_slash_date(l);
+                break;
+            }
+        }
+    }
+    let expire = expire.ok_or_else(|| {
+        "WorkBuddy 页面未识别到到期时间（如「到期时间 YYYY/MM/DD HH:MM:SS」）".to_string()
+    })?;
+
+    Ok(ParsedSub {
+        source: "workbuddy".to_string(),
+        name: format!("WorkBuddy {}", plan),
+        service: "腾讯".to_string(),
+        plan,
+        price: None,
+        currency: String::new(),
+        cycle,
+        expire,
+        auto_renew,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 合并写库（纯函数，便于单测）
 // ---------------------------------------------------------------------------
@@ -620,6 +773,7 @@ fn platform_zh(source: &str) -> &'static str {
     match source {
         "chatgpt" => "ChatGPT",
         "google" => "Google",
+        "workbuddy" => "WorkBuddy",
         _ => "其他",
     }
 }
@@ -680,13 +834,14 @@ fn outcome_line(o: &MergeOutcome) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// WebView2 拉取（单窗口顺序：ChatGPT 账单页 → Google 订阅页）
+// WebView2 拉取（单窗口顺序：ChatGPT 账单页 → Google 订阅页 → WorkBuddy 套餐与积分页）
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     ChatGpt,
     Google,
+    WorkBuddy,
     Done,
     Failed,
 }
@@ -695,6 +850,7 @@ struct Shared {
     stage: Stage,
     chatgpt: Option<ParsedSub>,
     google: Option<ParsedSub>,
+    workbuddy: Option<ParsedSub>,
     need_nav: Option<&'static str>,
     status: String,
     last_log_sig: String,
@@ -702,8 +858,11 @@ struct Shared {
     /// 连续两次轮询文本一致才认定「页面文本稳定」
     chatgpt_stable_text: Option<String>,
     google_stable_text: Option<String>,
+    workbuddy_stable_text: Option<String>,
     /// 登录后若落在 chatgpt.com 其他页面，回到账单页再读一次（只做一次）
     chatgpt_renav: bool,
+    /// 登录后若落在 WorkBuddy 其它页面，回到「套餐与积分」再读一次（只做一次）
+    workbuddy_renav: bool,
 }
 
 fn chatgpt_login_like(url: &str, title: &str, text: &str) -> bool {
@@ -739,15 +898,30 @@ fn google_login_like(url: &str) -> bool {
         || u.contains("/signup")
 }
 
+/// WorkBuddy 未登录时的登录页判断（页面出现「套餐与积分」就一定不是登录页）。
+fn workbuddy_login_like(url: &str, title: &str, text: &str) -> bool {
+    if text.contains("套餐与积分") {
+        return false;
+    }
+    let u = url.to_ascii_lowercase();
+    if u.contains("login")
+        || u.contains("passport")
+        || u.contains("signin")
+        || u.contains("sign-in")
+        || u.contains("sign_in")
+        || u.contains("sso")
+    {
+        return true;
+    }
+    title.contains("登录")
+        || title.contains("Log in")
+        || title.contains("Sign in")
+        || text.contains("登录")
+        || text.contains("扫码")
+}
+
 /// 写出最终结果：合并写库并打印摘要，返回进程退出码（0 成功 / 1 失败）。
-fn finalize(chatgpt: Option<ParsedSub>, google: Option<ParsedSub>) -> i32 {
-    let mut parsed = Vec::new();
-    if let Some(p) = chatgpt {
-        parsed.push(p);
-    }
-    if let Some(p) = google {
-        parsed.push(p);
-    }
+fn finalize(parsed: Vec<ParsedSub>) -> i32 {
     if parsed.is_empty() {
         eprintln!("[sync] 未获取到任何订阅信息（本地数据未改动）");
         return 1;
@@ -794,7 +968,7 @@ fn finalize(chatgpt: Option<ParsedSub>, google: Option<ParsedSub>) -> i32 {
     0
 }
 
-/// CLI `costCraft sync` 入口：打开 WebView2 窗口顺序读取两平台页面，解析后合并写库。
+/// CLI `costCraft sync` 入口：打开 WebView2 窗口顺序读取三家平台页面，解析后合并写库。
 /// 说明：tao 的 `EventLoop::run` 不会返回（退出时直接 `std::process::exit`），
 /// 因此合并写库与退出码在事件循环内完成，通过 `ControlFlow::ExitWithCode` 传出。
 pub fn run_cli_sync() -> i32 {
@@ -815,13 +989,16 @@ pub fn run_cli_sync() -> i32 {
         stage: Stage::ChatGpt,
         chatgpt: None,
         google: None,
+        workbuddy: None,
         need_nav: None,
         status: "正在打开 ChatGPT 账单页…".to_string(),
         last_log_sig: String::new(),
         error: None,
         chatgpt_stable_text: None,
         google_stable_text: None,
+        workbuddy_stable_text: None,
         chatgpt_renav: false,
+        workbuddy_renav: false,
     }));
 
     // WebView2 用户数据目录候选（登录态跨进程持久、独立于用户日常浏览器）：
@@ -916,8 +1093,9 @@ pub fn run_cli_sync() -> i32 {
                                 println!("[sync] 已解析 Google 订阅页：{}", one_line(&p));
                                 st.google = Some(p);
                                 st.google_stable_text = None;
-                                st.stage = Stage::Done;
-                                st.status = "同步完成".to_string();
+                                st.stage = Stage::WorkBuddy;
+                                st.need_nav = Some(WORKBUDDY_URL);
+                                st.status = "正在打开 WorkBuddy 套餐与积分页…".to_string();
                             } else {
                                 st.google_stable_text = Some(text.to_string());
                                 st.status = "正在确认 Google 订阅页内容…".to_string();
@@ -930,6 +1108,37 @@ pub fn run_cli_sync() -> i32 {
                         st.status = "请在窗口中登录 Google（登录后会自动读取）".to_string();
                     } else {
                         st.status = "正在打开 Google 订阅页…".to_string();
+                    }
+                }
+                Stage::WorkBuddy => {
+                    let wb_host = url.contains("workbuddy.cn");
+                    let on_wb_plans = url.contains("workbuddy.cn/profile/plans-usage")
+                        || (wb_host && text.contains("套餐与积分"));
+                    if on_wb_plans {
+                        if let Ok(p) = parse_workbuddy(text) {
+                            if st.workbuddy_stable_text.as_deref() == Some(text) {
+                                println!("[sync] 已解析 WorkBuddy 套餐与积分页：{}", one_line(&p));
+                                st.workbuddy = Some(p);
+                                st.workbuddy_stable_text = None;
+                                st.stage = Stage::Done;
+                                st.status = "同步完成".to_string();
+                            } else {
+                                st.workbuddy_stable_text = Some(text.to_string());
+                                st.status = "正在确认 WorkBuddy 套餐与积分页内容…".to_string();
+                            }
+                        } else {
+                            st.workbuddy_stable_text = None;
+                            st.status = "正在读取 WorkBuddy 套餐与积分页…".to_string();
+                        }
+                    } else if workbuddy_login_like(url, title, text) {
+                        st.status = "请在窗口中登录 WorkBuddy（登录后会自动读取）".to_string();
+                    } else if wb_host && text.chars().count() > 200 && !st.workbuddy_renav {
+                        // 登录后若落在 WorkBuddy 其它页面（如首页），回到「套餐与积分」再读一次
+                        st.workbuddy_renav = true;
+                        st.need_nav = Some(WORKBUDDY_URL);
+                        st.status = "正在打开 WorkBuddy 套餐与积分页…".to_string();
+                    } else {
+                        st.status = "正在打开 WorkBuddy 套餐与积分页…".to_string();
                     }
                 }
                 Stage::Done | Stage::Failed => {}
@@ -971,8 +1180,8 @@ pub fn run_cli_sync() -> i32 {
     }
     println!("[sync] 正在同步，请在窗口里完成登录（如已登录会自动读取并关闭）");
     println!(
-        "[sync] 依次读取 ChatGPT 账单页（{}）与 Google 订阅页（{}）",
-        CHATGPT_URL, GOOGLE_URL
+        "[sync] 依次读取 ChatGPT 账单页（{}）、Google 订阅页（{}）与 WorkBuddy 套餐与积分页（{}）",
+        CHATGPT_URL, GOOGLE_URL, WORKBUDDY_URL
     );
 
     let timeout_secs = std::env::var("COSTCRAFT_SYNC_TIMEOUT")
@@ -995,7 +1204,7 @@ pub fn run_cli_sync() -> i32 {
                 *control_flow = ControlFlow::ExitWithCode(1);
             }
             Event::MainEventsCleared => {
-                let (stage, status, error, chatgpt, google) = {
+                let (stage, status, error, chatgpt, google, workbuddy) = {
                     let Ok(mut st) = shared.lock() else {
                         eprintln!("[sync] 内部状态异常（本地数据未改动）");
                         *control_flow = ControlFlow::ExitWithCode(1);
@@ -1017,8 +1226,12 @@ pub fn run_cli_sync() -> i32 {
                                 "等待 ChatGPT 账单页超时（{} 秒；请在窗口里完成登录后重试）",
                                 timeout_secs
                             ),
-                            _ => format!(
+                            Stage::Google => format!(
                                 "等待 Google 订阅页超时（{} 秒；请在窗口里完成登录后重试）",
+                                timeout_secs
+                            ),
+                            _ => format!(
+                                "等待 WorkBuddy 套餐与积分页超时（{} 秒；请在窗口里完成登录后重试）",
                                 timeout_secs
                             ),
                         });
@@ -1030,6 +1243,7 @@ pub fn run_cli_sync() -> i32 {
                         st.error.clone(),
                         st.chatgpt.clone(),
                         st.google.clone(),
+                        st.workbuddy.clone(),
                     )
                 };
                 let want_title = if status.is_empty() {
@@ -1043,7 +1257,17 @@ pub fn run_cli_sync() -> i32 {
                 }
                 match stage {
                     Stage::Done => {
-                        let code = finalize(chatgpt, google);
+                        let mut parsed = Vec::new();
+                        if let Some(p) = chatgpt {
+                            parsed.push(p);
+                        }
+                        if let Some(p) = google {
+                            parsed.push(p);
+                        }
+                        if let Some(p) = workbuddy {
+                            parsed.push(p);
+                        }
+                        let code = finalize(parsed);
                         *control_flow = ControlFlow::ExitWithCode(code);
                     }
                     Stage::Failed => {
@@ -1118,6 +1342,39 @@ Google AI Pro (5 TB)
 与您的 Google 账号相关联的订阅
 非活跃
 隐私权条款帮助关于
+";
+
+    // WorkBuddy「套餐与积分」页 fixture（结构照实测页面，套餐/日期/积分数值均为编造）
+    const FIXTURE_WORKBUDDY_MONTHLY: &str = "\
+套餐与积分
+查看订阅计划、积分余额与使用明细。
+会员中心
+Buddy One VIP
+连续包月 · 到期自动续费
+· 
+关闭自动续费
+到期时间 2028/01/15 10:20:30
+查看套餐权益
+套餐管理
+套餐积分
+下次刷新时间：2028/01/15 10:20:31
+基础积分
+到期时间：2028/01/15 10:20:30
+可用积分
+12,345.67 / 50,000
+";
+
+    const FIXTURE_WORKBUDDY_YEARLY_OFF: &str = "\
+套餐与积分
+查看订阅计划、积分余额与使用明细。
+Buddy One 标准版
+连续包年
+开启自动续费
+到期时间 2028/09/30 23:59:59
+套餐管理
+套餐积分
+可用积分
+0.00 / 1,000
 ";
 
     #[test]
@@ -1359,5 +1616,137 @@ Google AI Plus
         assert_eq!(g.price.as_deref(), Some("12.99"));
         assert_eq!(g.currency, "USD");
         assert_eq!(g.cycle, Some(Cycle::Yearly));
+    }
+
+    fn fixture_workbuddy() -> ParsedSub {
+        parse_workbuddy(FIXTURE_WORKBUDDY_MONTHLY).unwrap()
+    }
+
+    #[test]
+    fn workbuddy_monthly_parsed() {
+        let p = parse_workbuddy(FIXTURE_WORKBUDDY_MONTHLY).unwrap();
+        assert_eq!(p.source, "workbuddy");
+        assert_eq!(p.name, "WorkBuddy Buddy One VIP");
+        assert_eq!(p.service, "腾讯");
+        assert_eq!(p.plan, "Buddy One VIP");
+        assert_eq!(p.cycle, Some(Cycle::Monthly));
+        assert!(p.auto_renew);
+        assert_eq!(p.expire, "2028-01-15");
+        assert!(p.price.is_none());
+        assert_eq!(p.currency, "");
+    }
+
+    #[test]
+    fn workbuddy_yearly_and_auto_renew_off() {
+        // 连续包年 + 「开启自动续费」（说明当前已关闭）→ yearly、auto_renew=false
+        let p = parse_workbuddy(FIXTURE_WORKBUDDY_YEARLY_OFF).unwrap();
+        assert_eq!(p.plan, "Buddy One 标准版");
+        assert_eq!(p.name, "WorkBuddy Buddy One 标准版");
+        assert_eq!(p.cycle, Some(Cycle::Yearly));
+        assert!(!p.auto_renew);
+        assert_eq!(p.expire, "2028-09-30");
+        assert!(p.price.is_none());
+        assert_eq!(p.currency, "");
+        // 「已关闭自动续费」也判为关闭（不能因子串「关闭自动续费」误判为开启）
+        let off2 = FIXTURE_WORKBUDDY_YEARLY_OFF.replace("开启自动续费", "已关闭自动续费");
+        let p2 = parse_workbuddy(&off2).unwrap();
+        assert!(!p2.auto_renew);
+        assert_eq!(p2.cycle, Some(Cycle::Yearly));
+        // 「连续包月」+「开启自动续费」→ monthly、关闭
+        let m_off = FIXTURE_WORKBUDDY_MONTHLY.replace("关闭自动续费", "开启自动续费");
+        let p3 = parse_workbuddy(&m_off).unwrap();
+        assert_eq!(p3.cycle, Some(Cycle::Monthly));
+        assert!(!p3.auto_renew);
+        // 没有任何自动续费字样 + 连续包月 → 默认开启
+        let m_default = FIXTURE_WORKBUDDY_MONTHLY
+            .replace("连续包月 · 到期自动续费", "连续包月")
+            .replace("关闭自动续费", "");
+        let p4 = parse_workbuddy(&m_default).unwrap();
+        assert!(p4.auto_renew);
+        assert_eq!(p4.cycle, Some(Cycle::Monthly));
+    }
+
+    #[test]
+    fn workbuddy_invalid_text_errors() {
+        assert!(parse_workbuddy("").is_err());
+        assert!(parse_workbuddy("登录\n请扫码登录 WorkBuddy").is_err());
+        // 有页标但无套餐名
+        assert!(parse_workbuddy("套餐与积分\n查看订阅计划、积分余额与使用明细。\n到期时间 2028/01/15 10:20:30").is_err());
+        // 有套餐名但无到期时间
+        assert!(parse_workbuddy("套餐与积分\nBuddy One VIP\n连续包月 · 到期自动续费\n关闭自动续费").is_err());
+    }
+
+    #[test]
+    fn slash_date_parsing() {
+        assert_eq!(find_slash_date("到期时间 2028/01/15 10:20:30").as_deref(), Some("2028-01-15"));
+        assert_eq!(find_slash_date("到期时间：2028/9/5 00:00:00").as_deref(), Some("2028-09-05"));
+        assert_eq!(find_slash_date("下次刷新时间：2028/01/15 10:20:31").as_deref(), Some("2028-01-15"));
+        assert_eq!(find_slash_date("2028/02/30 00:00:00"), None);
+        assert_eq!(find_slash_date("没有日期"), None);
+    }
+
+    #[test]
+    fn merge_workbuddy_new_then_update() {
+        let mut db = Db::default();
+        let out = apply_parsed(&mut db, &[fixture_workbuddy()], "2026-12-29");
+        assert_eq!(out.len(), 1);
+        assert_eq!(db.subscriptions.len(), 1);
+        let w = &db.subscriptions[0];
+        assert_eq!(w.id, "1");
+        assert_eq!(w.source, "workbuddy");
+        assert_eq!(w.name, "WorkBuddy Buddy One VIP");
+        assert_eq!(w.service, "腾讯");
+        assert_eq!(w.plan, "Buddy One VIP");
+        assert_eq!(w.cycle, Some(Cycle::Monthly));
+        assert!(w.auto_renew);
+        assert_eq!(w.expire, "2028-01-15");
+        assert_eq!(w.anchor_day, Some(15));
+        assert!(w.price.is_none());
+        assert_eq!(w.currency, "");
+        assert_eq!(w.history.len(), 1);
+        assert_eq!(w.history[0].action, "add");
+        assert_eq!(out[0].action, MergeAction::Added);
+
+        // 用户手动改过到期日 / 加过备注与起始日 → 再同步应更新并保留 note/start，追加 sync 历史
+        db.subscriptions[0].expire = "2028-02-15".into();
+        db.subscriptions[0].note = "已开票备注".into();
+        db.subscriptions[0].start = "2027-01-01".into();
+        let out2 = apply_parsed(&mut db, &[fixture_workbuddy()], "2026-12-30");
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].action, MergeAction::Updated);
+        assert_eq!(db.subscriptions.len(), 1);
+        let w = &db.subscriptions[0];
+        assert_eq!(w.expire, "2028-01-15");
+        assert!(w.auto_renew);
+        assert_eq!(w.note, "已开票备注");
+        assert_eq!(w.start, "2027-01-01");
+        assert_eq!(w.updated_at, "2026-12-30");
+        assert_eq!(w.history.len(), 2);
+        assert_eq!(w.history[1].action, "sync");
+        assert_eq!(w.history[1].from, "2028-02-15");
+        assert_eq!(w.history[1].to, "2028-01-15");
+        assert_eq!(w.history[1].note, "账号同步");
+
+        // 再同步一次：幂等（仍 1 条、无新历史）
+        let out3 = apply_parsed(&mut db, &[fixture_workbuddy()], "2026-12-31");
+        assert_eq!(out3[0].action, MergeAction::Unchanged);
+        assert_eq!(db.subscriptions.len(), 1);
+        assert_eq!(db.subscriptions[0].history.len(), 2);
+    }
+
+    #[test]
+    fn merge_three_platforms_one_record_per_source() {
+        let mut db = Db::default();
+        let parsed = vec![fixture_chatgpt(), fixture_google(), fixture_workbuddy()];
+        let out = apply_parsed(&mut db, &parsed, "2026-12-29");
+        assert_eq!(out.len(), 3);
+        assert_eq!(db.subscriptions.len(), 3);
+        let sources: Vec<&str> = db.subscriptions.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(sources, vec!["chatgpt", "google", "workbuddy"]);
+        let ids: Vec<&str> = db.subscriptions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2", "3"]);
+        let out2 = apply_parsed(&mut db, &parsed, "2026-12-30");
+        assert_eq!(db.subscriptions.len(), 3);
+        assert!(out2.iter().all(|o| o.action == MergeAction::Unchanged));
     }
 }

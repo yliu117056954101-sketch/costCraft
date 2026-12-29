@@ -1,4 +1,4 @@
-//! 账号同步探针：用 WebView2（wry）开一个独立浏览器窗口，打开 ChatGPT / Google 订阅页，
+//! 账号同步探针：用 WebView2（wry）开一个独立浏览器窗口，打开 ChatGPT / Google / WorkBuddy 订阅页，
 //! 用户在窗口里自己登录（密码/验证码不经过程序），页面文字每 2.5 秒经 IPC 回传，
 //! 落盘到 `<web 候选目录>/web-probe.json`（{url,title,text}），用于确认能否读出套餐与续订日期。
 //!
@@ -15,14 +15,31 @@ use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
 use wry::{WebContext, WebViewBuilder};
 
-/// 注入到每个页面的采集脚本：定时把 location.href / title / body.innerText 投给宿主。
+/// 注入到每个页面的采集脚本：定时把 location.href / title / body.innerText / 页面链接投给宿主；
+/// 同时把 target=_blank 与 window.open 改成本窗口跳转（探针窗口无标签页，否则“个人中心”这类新开链接点击无反应）。
 const COLLECT_JS: &str = r#"
 (function () {
+  try {
+    window.open = function (u) { if (u) location.href = String(u); return null; };
+    document.addEventListener('click', function (ev) {
+      var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+      if (a && (a.target === '_blank' || a.target === 'blank')) {
+        ev.preventDefault();
+        if (a.href) location.href = a.href;
+      }
+    }, true);
+  } catch (e) {}
   function post() {
     try {
       var t = (document.body && document.body.innerText) || '';
       if (t.length > 40000) t = t.slice(0, 40000);
-      window.ipc.postMessage(JSON.stringify({ url: location.href, title: document.title, text: t }));
+      var links = [];
+      var as = document.querySelectorAll('a[href]');
+      for (var i = 0; i < as.length && i < 120; i++) {
+        var txt = (as[i].innerText || '').trim().slice(0, 40).replace(/\s+/g, ' ');
+        if (txt) links.push(txt + ' => ' + as[i].href);
+      }
+      window.ipc.postMessage(JSON.stringify({ url: location.href, title: document.title, text: t, links: links }));
     } catch (e) {}
   }
   setInterval(post, 2500);

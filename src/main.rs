@@ -154,8 +154,8 @@ fn print_help() {
   costCraft show <id>           查看单条记录（含续费历史）
   costCraft remove <id>         删除记录
   costCraft export <文件路径>    导出当前订阅台账 JSON（备份/迁移）
-  costCraft sync                同步账号：打开窗口读取 ChatGPT 账单页与 Google 订阅页
-                                （已登录会自动读取并关闭；首次需在窗口中登录一次）
+  costCraft sync                同步账号：打开窗口依次读取 ChatGPT 账单页、Google 订阅页与
+                                WorkBuddy 套餐与积分页（已登录会自动读取并关闭；首次需在窗口里登录一次）
 
 数据: %APPDATA%\costCraft\subscriptions.json（可用环境变量 COSTCRAFT_DATA_DIR 覆盖目录）
 调试: COSTCRAFT_TODAY=YYYY-MM-DD 可覆盖「今天」（测试用）"#,
